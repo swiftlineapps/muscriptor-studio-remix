@@ -13,8 +13,15 @@ from studio.tab import find_part
 from studio.tracks import base_instrument, track_title, write_midi
 
 
-def note(instrument, pitch=60, start=0.0):
-    return {"instrument": instrument, "pitch": pitch, "start": start, "end": start + 1.0}
+def note(instrument, pitch=60, start=0.0, volume=127, velocity=100):
+    return {
+        "instrument": instrument,
+        "pitch": pitch,
+        "start": start,
+        "end": start + 1.0,
+        "volume": volume,
+        "velocity": velocity,
+    }
 
 
 @pytest.fixture(scope="module")
@@ -100,10 +107,128 @@ def test_only_the_split_track_can_be_exported(client):
     assert tracks["acoustic guitar 2"]["program"] == 24
 
 
+def test_custom_playback_tracks_keep_their_name_and_gm_fallback_program(client):
+    response = client.post(
+        "/studio/api/export",
+        json={
+            "notes": [
+                {
+                    **note("acoustic_guitar#custom-ukulele"),
+                    "track_name": "Concert Ukulele",
+                    "midi_program": 24,
+                },
+                {
+                    **note("acoustic_guitar#custom-keys", pitch=72),
+                    "track_name": "Custom Keys",
+                    "midi_program": 0,
+                },
+            ]
+        },
+    )
+    assert response.status_code == 200
+    tracks = note_tracks(response.content)
+    assert tracks["Concert Ukulele"]["program"] == 24
+    assert tracks["Custom Keys"]["program"] == 0
+
+
+def test_imported_program_tracks_keep_unique_names_and_programs(client):
+    response = client.post(
+        "/studio/api/export",
+        json={
+            "notes": [{
+                **note("program_73#import-abc123"),
+                "track_name": "Imported Flute",
+                "midi_program": 73,
+            }]
+        },
+    )
+    assert response.status_code == 200
+    track = note_tracks(response.content)["Imported Flute"]
+    assert track["program"] == 73
+
+
+def test_custom_fallback_program_is_bounded(client):
+    response = client.post(
+        "/studio/api/export",
+        json={
+            "notes": [{
+                **note("acoustic_guitar#custom-ukulele"),
+                "track_name": "Ukulele",
+                "midi_program": 128,
+            }]
+        },
+    )
+    assert response.status_code == 422
+
+
 def test_a_song_with_no_split_track_is_the_same_as_upstreams_export(client):
     body = {"notes": [note("acoustic_guitar", 50), note("drums", 36)]}
     ours = client.post("/studio/api/export", json=body).content
     assert ours == client.post("/export", json=body).content
+
+
+def test_track_volumes_export_as_independent_cc7_without_changing_note_velocity(client):
+    notes = [
+        note("acoustic_guitar", pitch=50, volume=38),
+        note("acoustic_guitar#2", pitch=76, volume=91),
+    ]
+    response = client.post("/studio/api/export", json={"notes": notes})
+    assert response.status_code == 200
+    midi = mido.MidiFile(file=io.BytesIO(response.content))
+    by_name = {}
+    for track in midi.tracks:
+        name = next((message.name for message in track if message.type == "track_name"), None)
+        if name not in ("acoustic guitar", "acoustic guitar 2"):
+            continue
+        volume = next(
+            message.value
+            for message in track
+            if message.type == "control_change" and message.control == 7
+        )
+        note_on = next(message for message in track if message.type == "note_on" and message.velocity > 0)
+        by_name[name] = (volume, note_on.velocity)
+    assert by_name["acoustic guitar"][0] == 38
+    assert by_name["acoustic guitar 2"][0] == 91
+
+    default = client.post(
+        "/studio/api/export",
+        json={"notes": [{**item, "volume": 127} for item in notes]},
+    )
+    default_midi = mido.MidiFile(file=io.BytesIO(default.content))
+    default_velocities = [
+        message.velocity
+        for track in default_midi.tracks
+        for message in track
+        if message.type == "note_on" and message.velocity > 0
+    ]
+    assert sorted(velocity for _, velocity in by_name.values()) == sorted(default_velocities)
+
+
+def test_note_velocities_are_independent_within_same_instrument_track(client):
+    notes = [
+        note("acoustic_guitar", pitch=60, start=0, velocity=35),
+        note("acoustic_guitar", pitch=60, start=2, velocity=89),
+        note("acoustic_guitar#2", pitch=60, start=1, velocity=57),
+    ]
+    response = client.post("/studio/api/export", json={"notes": notes})
+    assert response.status_code == 200
+    midi = mido.MidiFile(file=io.BytesIO(response.content))
+    velocities = {}
+    for track in midi.tracks:
+        name = next((message.name for message in track if message.type == "track_name"), None)
+        if name in ("acoustic guitar", "acoustic guitar 2"):
+            velocities[name] = [
+                message.velocity
+                for message in track
+                if message.type == "note_on" and message.velocity > 0
+            ]
+    assert velocities == {"acoustic guitar": [35, 89], "acoustic guitar 2": [57]}
+
+
+@pytest.mark.parametrize("velocity", [0, 128])
+def test_invalid_note_velocities_are_rejected(client, velocity):
+    response = client.post("/studio/api/export", json={"notes": [note("violin", velocity=velocity)]})
+    assert response.status_code == 422
 
 
 def test_options_reach_the_export(client):

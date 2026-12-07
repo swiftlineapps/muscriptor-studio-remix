@@ -26,13 +26,21 @@ export function scoreRequest(
 ) {
   const grid = doc.beat_grid;
   const meter = doc.meter ?? grid?.beats_per_bar ?? 4;
+  const trackNames = Object.fromEntries((doc.tracks ?? []).map((track) => [track.instrument, track.name]));
   return {
-    notes: notes.map(({ instrument, pitch, start, end }) => ({
-      instrument,
-      pitch,
-      start,
-      end,
-    })),
+    notes: notes.map((note) => {
+      const track = doc.tracks?.find((candidate) => candidate.id === note.trackId)
+        ?? doc.tracks?.find((candidate) => candidate.instrument === note.instrument);
+      const custom = doc.customInstruments?.find((instrument) => instrument.id === track?.customInstrumentId);
+      return {
+        instrument: note.instrument,
+        pitch: note.pitch,
+        start: note.start,
+        end: note.end,
+        track_name: track?.name ?? custom?.name ?? note.instrument,
+        ...(custom ? { midi_program: custom.gmFallbackProgram } : {}),
+      };
+    }),
     beat_grid: grid && {
       ...grid,
       onset_delay: grid.onset_delay ?? 0,
@@ -51,6 +59,7 @@ export function scoreRequest(
     chords: true,
     page: "letter",
     fretboard: fretboardRequest(doc.fretboard),
+    track_names: trackNames,
   };
 }
 
@@ -63,6 +72,7 @@ export function fretboardRequest(choice: Fretboard | null | undefined): Fretboar
 const PLAYS: Record<Fretboard["tuning"], string> = {
   guitar: "guitar",
   drop_d: "guitar",
+  bass: "bass",
   ukulele: "ukulele",
   ukulele_low_g: "ukulele",
 };
@@ -158,6 +168,16 @@ export function measureAt(
 
 const measureEnd = (view: Pick<ScoreView, "measures" | "end">, i: number) =>
   view.measures[i + 1] ?? view.end;
+
+/** The time span of the measure containing `time`, or null outside the score. */
+export function measureRangeAt(
+  view: Pick<ScoreView, "measures" | "end">,
+  time: number,
+): { start: number; end: number } | null {
+  const index = measureAt(view, time);
+  if (index < 0) return null;
+  return { start: view.measures[index], end: measureEnd(view, index) };
+}
 
 /** Where the playhead goes at `time`, or null outside the score. */
 export function positionAt(

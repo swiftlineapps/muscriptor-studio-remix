@@ -11,11 +11,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from itertools import product
+from typing import Any
 
 # MIDI pitch of each open string, from string 1 (the highest line in tab) down.
 TUNINGS: dict[str, tuple[int, ...]] = {
     "guitar": (64, 59, 55, 50, 45, 40),
     "drop_d": (64, 59, 55, 50, 45, 38),
+    "bass": (43, 38, 33, 28),
     # Re-entrant: string 4 is a high G, above the C on string 3.
     "ukulele": (69, 64, 60, 67),
     "ukulele_low_g": (69, 64, 60, 55),
@@ -52,11 +54,11 @@ class FretResult:
     dropped: int = 0  # chord notes left out because the strings ran out
 
 
-def fit_pitch(pitch: int, tuning: str, capo: int) -> int:
+def fit_pitch(pitch: int, tuning: str, capo: int, max_fret: int = MAX_FRET) -> int:
     """`pitch`, moved by octaves until some string can play it."""
     strings = TUNINGS[tuning]
     low = min(strings) + capo
-    high = max(strings) + capo + MAX_FRET
+    high = max(strings) + capo + max_fret
     while pitch < low:
         pitch += 12
     while pitch > high:
@@ -65,13 +67,17 @@ def fit_pitch(pitch: int, tuning: str, capo: int) -> int:
 
 
 def _choices(
-    pitch: int, strings: tuple[int, ...], capo: int, blocked: frozenset[int] = frozenset()
+    pitch: int,
+    strings: tuple[int, ...],
+    capo: int,
+    blocked: frozenset[int] = frozenset(),
+    max_fret: int = MAX_FRET,
 ) -> list[tuple[int, int]]:
     """(string, fret) pairs that play `pitch`, on strings not in `blocked`."""
     out = []
     for index, open_pitch in enumerate(strings):
         fret = pitch - open_pitch - capo
-        if 0 <= fret <= MAX_FRET and index + 1 not in blocked:
+        if 0 <= fret <= max_fret and index + 1 not in blocked:
             out.append((index + 1, fret))
     return out
 
@@ -97,9 +103,10 @@ def _fingerings(
     capo: int,
     max_span: int,
     blocked: frozenset[int] = frozenset(),
+    max_fret: int = MAX_FRET,
 ) -> list[tuple[tuple[int, int], ...]]:
     """Every way to play all of `pitches` at once, one string each."""
-    options = [_choices(p, strings, capo, blocked) for p in pitches]
+    options = [_choices(p, strings, capo, blocked, max_fret) for p in pitches]
     found = []
     for combo in product(*options):
         used = [s for s, _ in combo]
@@ -112,8 +119,75 @@ def _fingerings(
     return found[:BEAM]
 
 
+def is_playable_group(
+    pitches: list[int],
+    tuning: str,
+    capo: int = 0,
+    max_fret: int = MAX_FRET,
+) -> bool:
+    """Whether every exact sounding pitch fits one string and a four-fret hand span."""
+    strings = TUNINGS[tuning]
+    return (
+        bool(pitches)
+        and len(pitches) <= len(strings)
+        and bool(_fingerings(pitches, strings, capo, MAX_SPAN, max_fret=max_fret))
+    )
+
+
+def separate_string_notes(
+    notes: list[dict[str, Any]],
+    tuning: str,
+    capo: int = 0,
+    max_fret: int = MAX_FRET,
+    max_polyphony: int | None = None,
+    max_tracks: int = 32,
+) -> dict[str, list[Any]]:
+    """Greedily partition timed notes so every overlapping group has an exact fingering."""
+    capacity = max_polyphony or len(TUNINGS[tuning])
+    groups: list[list[dict[str, Any]]] = []
+    ambiguous: set[str] = set()
+    unplayable: set[str] = set()
+    for note in sorted(notes, key=lambda item: (item["start"], item["pitch"], item["id"])):
+        candidates = []
+        for index, group in enumerate(groups):
+            active = [item for item in group if item["end"] > note["start"]]
+            pitches = [item["pitch"] for item in active] + [note["pitch"]]
+            if len(active) < capacity and is_playable_group(pitches, tuning, capo, max_fret):
+                last = group[-1]
+                cost = abs(note["pitch"] - last["pitch"]) + max(0, note["start"] - last["start"]) * 0.1
+                candidates.append((cost, index))
+        if candidates:
+            candidates.sort()
+            if len(candidates) > 1 and abs(candidates[0][0] - candidates[1][0]) < 0.001:
+                ambiguous.add(note["id"])
+            groups[candidates[0][1]].append(note)
+        elif len(groups) < max_tracks:
+            groups.append([note])
+            if not is_playable_group([note["pitch"]], tuning, capo, max_fret):
+                unplayable.add(note["id"])
+        else:
+            active_groups = [
+                (index, [item for item in group if item["end"] > note["start"]])
+                for index, group in enumerate(groups)
+            ]
+            index, active = min(active_groups, key=lambda item: len(item[1]))
+            groups[index].append(note)
+            unplayable.update(item["id"] for item in active)
+            unplayable.add(note["id"])
+
+    return {
+        "groups": [[note["id"] for note in group] for group in groups],
+        "unplayable_note_ids": sorted(unplayable),
+        "ambiguous_note_ids": sorted(ambiguous),
+    }
+
+
 def _playable(
-    pitches: list[int], strings: tuple[int, ...], capo: int, blocked: frozenset[int] = frozenset()
+    pitches: list[int],
+    strings: tuple[int, ...],
+    capo: int,
+    blocked: frozenset[int] = frozenset(),
+    max_fret: int = MAX_FRET,
 ):
     """Fingerings for `pitches`, and the pitches they cover.
 
@@ -122,7 +196,7 @@ def _playable(
     """
     kept = list(pitches)
     while kept:
-        found = _fingerings(kept, strings, capo, MAX_SPAN, blocked)
+        found = _fingerings(kept, strings, capo, MAX_SPAN, blocked, max_fret)
         if found:
             return kept, found
         if len(kept) <= 2:
@@ -132,7 +206,9 @@ def _playable(
     return [], [()]
 
 
-def fret_groups(groups: list[list[int]], tuning: str, capo: int = 0) -> FretResult:
+def fret_groups(
+    groups: list[list[int]], tuning: str, capo: int = 0, max_fret: int = MAX_FRET
+) -> FretResult:
     """Strings and frets for each group of pitches that start together."""
     strings = TUNINGS[tuning]
     result = FretResult()
@@ -141,14 +217,14 @@ def fret_groups(groups: list[list[int]], tuning: str, capo: int = 0) -> FretResu
         fitted = {}
         for source in group:
             if source not in fitted:
-                fitted[source] = fit_pitch(source, tuning, capo)
+                fitted[source] = fit_pitch(source, tuning, capo, max_fret)
         unique = sorted(set(fitted.values()))
         if len(unique) > len(strings):
             # The lowest and the highest carry the music: keep them, then the top.
             keep = [unique[0]] + unique[-(len(strings) - 1):]
             result.dropped += len(unique) - len(keep)
             unique = keep
-        kept, options = _playable(unique, strings, capo)
+        kept, options = _playable(unique, strings, capo, max_fret=max_fret)
         result.dropped += len(unique) - len(kept)
         prepared.append((fitted, kept, options))
 
@@ -190,7 +266,12 @@ def fret_groups(groups: list[list[int]], tuning: str, capo: int = 0) -> FretResu
 
 
 def refret_group(
-    group: list[Fret], tuning: str, capo: int, blocked: set[int], near: int | None
+    group: list[Fret],
+    tuning: str,
+    capo: int,
+    blocked: set[int],
+    near: int | None,
+    max_fret: int = MAX_FRET,
 ) -> list[Fret]:
     """`group` again, off the strings in `blocked`: notes held by ties are on them.
 
@@ -199,7 +280,7 @@ def refret_group(
     """
     strings = TUNINGS[tuning]
     wanted = sorted({f.pitch for f in group if f.string is not None})
-    kept, options = _playable(wanted, strings, capo, frozenset(blocked))
+    kept, options = _playable(wanted, strings, capo, frozenset(blocked), max_fret)
 
     def cost(combo) -> float:
         frets = tuple(f for _, f in combo)

@@ -7,6 +7,7 @@ import {
   isStaleBuild,
   measureAt,
   measureBoxes,
+  measureRangeAt,
   positionAt,
   renamedParts,
   scoreRequest,
@@ -30,6 +31,14 @@ describe("measureAt", () => {
     expect(measureAt(view, 1.99)).toBe(0);
     expect(measureAt(view, 2)).toBe(1);
     expect(measureAt(view, 5.9)).toBe(2);
+  });
+
+  describe("measureRangeAt", () => {
+    it("returns the selected measure bounds and ignores times outside the score", () => {
+      expect(measureRangeAt(view, 2.5)).toEqual({ start: 2, end: 4 });
+      expect(measureRangeAt(view, -1)).toBeNull();
+      expect(measureRangeAt(view, 6)).toBeNull();
+    });
   });
 
   it("is -1 before the first measure and from the end", () => {
@@ -153,7 +162,13 @@ describe("scoreRequest", () => {
 
   it("sends stored times, the key in use and chords", () => {
     const body = scoreRequest(doc(null, 3), [note], { tonic: 2, mode: "minor" });
-    expect(body.notes).toEqual([{ instrument: "acoustic_piano", pitch: 60, start: 1, end: 2 }]);
+    expect(body.notes).toEqual([{
+      instrument: "acoustic_piano",
+      pitch: 60,
+      start: 1,
+      end: 2,
+      track_name: "acoustic_piano",
+    }]);
     expect(body.key).toEqual({ tonic: 2, mode: "minor" });
     expect(body.chords).toBe(true);
     expect(body.beat_grid?.onset_delay).toBe(0.1);
@@ -207,6 +222,7 @@ describe("fretboardRequest", () => {
     expect(fretboardRequest({ tuning: "ukulele", capo: 3, tab: "flutes", diagrams: false })).toEqual({
       tuning: "ukulele",
       capo: 3,
+      fret_count: 15,
       tab: "flutes",
       diagrams: false,
     });

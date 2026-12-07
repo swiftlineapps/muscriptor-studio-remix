@@ -104,4 +104,25 @@ describe("NoteStore", () => {
     s.apply({ update: [{ before: a, after: { ...a, pitch: 72 } }] });
     expect(a.pitch).toBe(60);
   });
+
+  it("undoes and redoes track metadata and note reassignment as one patch", () => {
+    const source = { id: "track-a", name: "Violin", instrument: "violin", volume: 74 };
+    const target = { id: "track-b", name: "Violin 2", instrument: "violin#2", volume: 55 };
+    const a = { ...note("a"), trackId: source.id };
+    const store = new NoteStore([a], [source]);
+
+    store.apply({
+      update: [{ before: a, after: { ...a, trackId: target.id, instrument: target.instrument } }],
+      addTrack: [target],
+    });
+    expect(store.get("a")?.trackId).toBe(target.id);
+    expect(store.tracks).toEqual([source, target]);
+
+    store.undo();
+    expect(store.get("a")).toEqual(a);
+    expect(store.tracks).toEqual([source]);
+    store.redo();
+    expect(store.get("a")?.trackId).toBe(target.id);
+    expect(store.tracks).toEqual([source, target]);
+  });
 });

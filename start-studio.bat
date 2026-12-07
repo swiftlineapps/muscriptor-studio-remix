@@ -1,5 +1,5 @@
 @echo off
-rem Starts MuScriptor Studio and opens it in the default browser.
+rem Starts MuScriptor Studio Remix and opens it in the default browser.
 rem   start-studio.bat          load no model yet: choose one in Studio
 rem   start-studio.bat large    load the large model now
 rem   start-studio.bat medium   load the medium model now
@@ -9,7 +9,7 @@ rem Runs .venv directly: "uv run" would re-sync and replace GPU torch with CPU t
 
 setlocal
 cd /d "%~dp0"
-title MuScriptor Studio
+title MuScriptor Studio Remix
 
 set "URL=http://127.0.0.1:8222/"
 set "MODEL="
@@ -21,7 +21,7 @@ call "%~dp0env.bat"
 
 curl.exe -sf -o nul --max-time 2 "%URL%studio/api/models"
 if not errorlevel 1 (
-    echo MuScriptor Studio is already running at %URL%studio/
+    echo MuScriptor Studio Remix is already running at %URL%studio/
     start "" "%URL%studio/"
     timeout /t 8
     exit /b 0
@@ -36,7 +36,7 @@ if not errorlevel 1 (
     exit /b 1
 )
 
-echo Starting MuScriptor Studio
+echo Starting MuScriptor Studio Remix
 echo The browser opens when the server is ready.
 
 rem Background wait: open the browser once the server answers (up to about 5 minutes).

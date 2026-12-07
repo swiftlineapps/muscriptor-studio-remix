@@ -1,5 +1,7 @@
 import clsx from "clsx";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { CustomInstrument } from "../api";
+import { customInstrumentTarget } from "../customInstruments";
 import { instrumentTargets } from "../editor/changeInstrument";
 import { displayName, scoreInstrument } from "../instruments";
 import { useInstrumentList } from "./InstrumentPicker";
@@ -12,10 +14,12 @@ export function InstrumentSwap(props: {
   from: string;
   /** Instruments that already have a track: choosing one merges into it. */
   tracks: string[];
+  customInstruments: CustomInstrument[];
+  customTracks: Record<string, string>;
   onPick: (to: string) => void;
   onClose: () => void;
 }) {
-  const { from, tracks, onPick, onClose } = props;
+  const { from, tracks, customInstruments, customTracks, onPick, onClose } = props;
   const available = useInstrumentList();
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
@@ -37,14 +41,27 @@ export function InstrumentSwap(props: {
   }, []);
 
   const matches = useMemo(() => {
-    const targets = instrumentTargets(available, from);
+    const targets = [
+      ...instrumentTargets(available, from).map((name) => ({
+        key: name,
+        target: name,
+        label: displayName(name),
+        score: scoreInstrument(name, query),
+        merge: tracks.includes(name),
+      })),
+      ...customInstruments.map((instrument) => ({
+        key: customInstrumentTarget(instrument.id),
+        target: customInstrumentTarget(instrument.id),
+        label: instrument.name,
+        score: scoreInstrument(instrument.name, query),
+        merge: tracks.includes(customTracks[instrument.id] ?? ""),
+      })),
+    ];
     if (!query.trim()) return targets;
     return targets
-      .map((name) => ({ name, score: scoreInstrument(name, query) }))
       .filter((m) => m.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map((m) => m.name);
-  }, [available, from, query]);
+      .sort((a, b) => b.score - a.score);
+  }, [available, customInstruments, customTracks, from, query, tracks]);
 
   return (
     <div ref={root} className="mt-1.5" onClick={(e) => e.stopPropagation()}>
@@ -68,7 +85,7 @@ export function InstrumentSwap(props: {
             setHighlight((h) => Math.max(h - 1, 0));
           } else if (e.key === "Enter" && matches[highlight]) {
             e.preventDefault();
-            onPick(matches[highlight]);
+            onPick(matches[highlight].target);
           } else if (e.key === "Escape") {
             onClose();
           }
@@ -81,28 +98,28 @@ export function InstrumentSwap(props: {
           aria-label="Instruments"
           className="mt-1 max-h-48 overflow-y-auto rounded-control border border-line-strong bg-raised p-1"
         >
-          {matches.map((name, i) => (
+          {matches.map((match, i) => (
             <li
-              key={name}
+              key={match.key}
               role="option"
               aria-selected={i === highlight}
               onMouseEnter={() => setHighlight(i)}
               onMouseDown={(e) => {
                 e.preventDefault();
-                onPick(name);
+                onPick(match.target);
               }}
               className={clsx(
                 "flex cursor-pointer items-baseline justify-between gap-2 rounded px-2 py-1 text-[13px]",
                 i === highlight ? "bg-hover text-content" : "text-muted",
               )}
             >
-              {displayName(name)}
-              {tracks.includes(name) && <span className="text-xs text-faint">merges</span>}
+              {match.label}
+              {match.merge && <span className="text-xs text-faint">merges</span>}
             </li>
           ))}
         </ul>
       ) : (
-        available.length > 0 && <p className="mt-1 px-1 text-xs text-muted">No instrument matches.</p>
+        (available.length > 0 || customInstruments.length > 0) && <p className="mt-1 px-1 text-xs text-muted">No instrument matches.</p>
       )}
     </div>
   );

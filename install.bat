@@ -1,5 +1,5 @@
 @echo off
-rem Installs MuScriptor Studio into this folder, and nothing outside it.
+rem Installs MuScriptor Studio Remix into this folder, and nothing outside it.
 rem   install.bat                  asks which models to download
 rem   install.bat small tagger     downloads those
 rem   install.bat none             skips the models
@@ -7,7 +7,7 @@ rem Safe to run again: each step skips what's already done.
 
 setlocal
 cd /d "%~dp0"
-title Install MuScriptor Studio
+title Install MuScriptor Studio Remix
 call "%~dp0env.bat"
 set "UV=%MUSCRIPTOR_ROOT%\.tools\uv\uv.exe"
 set "PY=%MUSCRIPTOR_ROOT%\.venv\Scripts\python.exe"
@@ -100,7 +100,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Done. Start MuScriptor Studio with start-studio.bat
+echo Done. Start MuScriptor Studio Remix with start-studio.bat
 pause
 exit /b 0
 

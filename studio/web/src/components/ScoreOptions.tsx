@@ -19,11 +19,12 @@ export function ScoreOptions(props: {
   value: Fretboard | null | undefined;
   /** Pitched tracks in the score, most notes first. */
   tracks: string[];
+  labels: Record<string, string>;
   /** Tracks silenced by a mute or by another track's solo. */
   muted: string[];
   onChange: (next: Fretboard) => void;
 }) {
-  const { tracks, muted, onChange } = props;
+  const { tracks, labels, muted, onChange } = props;
   const value = { ...NO_FRETBOARD, ...props.value };
   // A chosen track stays listed while it isn't in the score, so the choice isn't lost.
   const listed = value.tab && !tracks.includes(value.tab) ? [...tracks, value.tab] : tracks;
@@ -32,8 +33,8 @@ export function ScoreOptions(props: {
     ...listed.map((name) => ({
       value: name,
       label: tracks.includes(name)
-        ? `Tab: ${displayName(name)}`
-        : `Tab: ${displayName(name)} (${muted.includes(name) ? "muted" : "no notes"})`,
+        ? `Tab: ${labels[name] ?? displayName(name)}`
+        : `Tab: ${labels[name] ?? displayName(name)} (${muted.includes(name) ? "muted" : "no notes"})`,
     })),
   ];
   const fretted = Boolean(value.tab) || value.diagrams;
@@ -68,6 +69,20 @@ export function ScoreOptions(props: {
             onChange={(capo) => onChange({ ...value, capo })}
             className="w-28"
           />
+          <label className="flex items-center gap-1.5 text-xs text-muted">
+            Frets
+            <input
+              type="number"
+              min={4}
+              max={36}
+              value={value.fret_count ?? 15}
+              aria-label="Fret count"
+              onChange={(event) =>
+                onChange({ ...value, fret_count: Math.max(4, Math.min(36, Number(event.target.value))) })
+              }
+              className="h-8 w-16 rounded-control border border-line-strong bg-ink px-2 text-[13px] text-content"
+            />
+          </label>
         </>
       )}
     </div>

@@ -1,7 +1,8 @@
-import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import type { AudioEngine } from "../audio";
 import type { RollEditor } from "../editor/rollEditor";
 import { KEY_WIDTH, PianoRoll, RULER_H, type GridDisplay } from "../pianoroll";
+import { displayName } from "../instruments";
 
 export function PianoRollCanvas(props: {
   rollRef: RefObject<PianoRoll | null>;
@@ -10,9 +11,26 @@ export function PianoRollCanvas(props: {
   display: GridDisplay;
   onRange: (range: { start: number; end: number } | null) => void;
   setUserScrolled: Dispatch<SetStateAction<boolean>>;
+  onSelectOutOfRange: () => void;
+  onSelectExcessivePolyphony: () => void;
+  onSelectUnplayable: () => void;
+  onFoldOutOfRange: () => void;
+  canValidateStrings: boolean;
 }) {
-  const { rollRef, editorRef, audio, display, onRange, setUserScrolled } = props;
+  const {
+    rollRef, editorRef, audio, display, onRange, setUserScrolled,
+    onSelectOutOfRange, onSelectExcessivePolyphony, onSelectUnplayable,
+    onFoldOutOfRange, canValidateStrings,
+  } = props;
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; pitch: number; time: number } | null>(null);
+  const [velocity, setVelocity] = useState(100);
+  const [transposeBy, setTransposeBy] = useState(1);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (menu) menuRef.current?.focus();
+  }, [menu]);
 
   useEffect(() => {
     const canvas = canvasRef.current!;
@@ -81,6 +99,7 @@ export function PianoRollCanvas(props: {
     let ruler: { x: number; from: number; moved: boolean } | null = null;
     let rulerRange: { start: number; end: number } | null = null;
     const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -99,6 +118,23 @@ export function PianoRollCanvas(props: {
         keyDrag = { x, y: e.clientY - rect.top };
       }
       e.preventDefault();
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const editor = editorRef.current;
+      if (!editor?.claims(y)) return;
+      const note = editor.contextMenuAt(x, y);
+      if (!note) return;
+      e.preventDefault();
+      setVelocity(editor.selection[0]?.velocity ?? note.velocity ?? 100);
+      setMenu({
+        x: Math.min(e.clientX, window.innerWidth - 220),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 320)),
+        pitch: note.pitch,
+        time: roll.xToSeconds(x),
+      });
     };
     const onMouseMove = (e: MouseEvent) => {
       if (ruler) {
@@ -151,7 +187,7 @@ export function PianoRollCanvas(props: {
       const x = e.clientX - rect.left;
       if (x >= KEY_WIDTH) editorRef.current?.add(x, e.clientY - rect.top);
     };
-    const onMouseUp = () => {
+    const onMouseUp = (e: MouseEvent) => {
       if (ruler) {
         // A click moves the playhead and clears the range. A drag keeps it.
         const chosen = rulerRange && rulerRange.end - rulerRange.start >= 0.25 ? rulerRange : null;
@@ -171,7 +207,10 @@ export function PianoRollCanvas(props: {
       }
       if (editing) {
         editing = false;
-        editorRef.current?.up();
+        const trackId = (e.target as Element).closest<HTMLElement>("[data-track-id]")?.dataset.trackId;
+        if (!trackId || !editorRef.current?.dropSelectionOnTrack(trackId)) {
+          editorRef.current?.up();
+        }
       }
       if (scrub) {
         // One real seek to rebuild the (one-shot) note schedule from the
@@ -235,6 +274,7 @@ export function PianoRollCanvas(props: {
     canvas.addEventListener("touchmove", onTouchMove, { passive: false });
     canvas.addEventListener("touchend", onTouchEnd, { passive: false });
     canvas.addEventListener("mousedown", onMouseDown);
+    canvas.addEventListener("contextmenu", onContextMenu);
     canvas.addEventListener("dblclick", onDoubleClick);
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
@@ -244,6 +284,7 @@ export function PianoRollCanvas(props: {
       canvas.removeEventListener("touchmove", onTouchMove);
       canvas.removeEventListener("touchend", onTouchEnd);
       canvas.removeEventListener("mousedown", onMouseDown);
+      canvas.removeEventListener("contextmenu", onContextMenu);
       canvas.removeEventListener("dblclick", onDoubleClick);
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
@@ -252,9 +293,199 @@ export function PianoRollCanvas(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audio, rollRef, editorRef, setUserScrolled]);
 
+  const action = (run: (editor: RollEditor) => void) => {
+    const editor = editorRef.current;
+    if (editor) run(editor);
+    setMenu(null);
+  };
+
   return (
     <section className="relative h-full overflow-hidden bg-black">
       <canvas id="piano-roll" className="block h-full w-full" width={1200} height={400} ref={canvasRef} />
+      {menu && (
+        <>
+          <div className="fixed inset-0 z-30" onPointerDown={() => setMenu(null)} />
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label="Note editing"
+            tabIndex={-1}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setMenu(null);
+              }
+            }}
+            className="fixed z-40 max-h-[calc(100vh-16px)] min-w-52 overflow-y-auto rounded-panel border border-line-strong bg-panel p-1.5 shadow-pop outline-none"
+            style={{ left: menu.x, top: menu.y }}
+          >
+            <MenuAction onClick={() => {
+              onSelectOutOfRange();
+              setMenu(null);
+            }}>
+              Select out-of-range notes
+            </MenuAction>
+            <MenuAction onClick={() => {
+              onSelectExcessivePolyphony();
+              setMenu(null);
+            }}>
+              Select excessive overlaps
+            </MenuAction>
+            <MenuAction disabled={!canValidateStrings} onClick={() => {
+              onSelectUnplayable();
+              setMenu(null);
+            }}>
+              Select unplayable string chords
+            </MenuAction>
+            <MenuAction onClick={() => {
+              onFoldOutOfRange();
+              setMenu(null);
+            }}>
+              Preview octave folding…
+            </MenuAction>
+            <div className="my-1 border-t border-line" />
+            <MenuAction onClick={() => action((editor) => editor.selectTrack())}>Select track</MenuAction>
+            <MenuAction onClick={() => action((editor) => editor.selectPitch(menu.pitch, "same"))}>
+              Select same pitch
+            </MenuAction>
+            <MenuAction onClick={() => action((editor) => editor.selectPitch(menu.pitch, "above"))}>
+              Select above pitch
+            </MenuAction>
+            <MenuAction onClick={() => action((editor) => editor.selectPitch(menu.pitch, "below"))}>
+              Select below pitch
+            </MenuAction>
+            <div className="my-1 border-t border-line" />
+            <MenuAction
+              disabled={!editorRef.current?.canTransposeBy(1)}
+              onClick={() => action((editor) => editor.transposeSelection(1))}
+            >
+              Transpose up one semitone
+            </MenuAction>
+            <MenuAction
+              disabled={!editorRef.current?.canTransposeBy(-1)}
+              onClick={() => action((editor) => editor.transposeSelection(-1))}
+            >
+              Transpose down one semitone
+            </MenuAction>
+            <MenuAction
+              disabled={!editorRef.current?.canTransposeBy(12)}
+              onClick={() => action((editor) => editor.transposeSelection(12))}
+            >
+              Octave up
+            </MenuAction>
+            <MenuAction
+              disabled={!editorRef.current?.canTransposeBy(-12)}
+              onClick={() => action((editor) => editor.transposeSelection(-12))}
+            >
+              Octave down
+            </MenuAction>
+            <label
+              className="flex items-center gap-2 px-2.5 py-1.5 text-[13px] text-content"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <span>Semitones</span>
+              <input
+                type="number"
+                min={-127}
+                max={127}
+                step={1}
+                value={transposeBy}
+                aria-label="Transpose semitones"
+                onChange={(e) => setTransposeBy(Number(e.target.value))}
+                className="w-16 rounded border border-line bg-canvas px-1.5 py-1 text-right tabular"
+              />
+            </label>
+            <MenuAction
+              disabled={!transposeBy || !editorRef.current?.canTransposeBy(transposeBy)}
+              onClick={() => action((editor) => editor.transposeSelection(transposeBy))}
+            >
+              Transpose by semitones
+            </MenuAction>
+            <div className="my-1 border-t border-line" />
+            <MenuAction
+              disabled={!editorRef.current?.canMergeSelection}
+              onClick={() => action((editor) => editor.mergeSelection())}
+            >
+              Merge notes
+            </MenuAction>
+            <MenuAction
+              disabled={!editorRef.current?.canSplitAt(menu.time)}
+              onClick={() => action((editor) => editor.splitSelectionAt(menu.time))}
+            >
+              Split at clicked position
+            </MenuAction>
+            <MenuAction
+              disabled={!editorRef.current?.canSplitAt(audio.seconds)}
+              onClick={() => action((editor) => editor.splitSelectionAt(audio.seconds))}
+            >
+              Split at playhead
+            </MenuAction>
+            <label
+              className="flex items-center gap-2 px-2.5 py-1.5 text-[13px] text-content"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <span>Velocity</span>
+              <input
+                type="range"
+                min={1}
+                max={127}
+                value={velocity}
+                aria-label="Note velocity"
+                onChange={(e) => setVelocity(Number(e.target.value))}
+                className="h-4 min-w-0 flex-1 accent-accent"
+              />
+              <span className="tabular w-6 text-right">{velocity}</span>
+            </label>
+            <MenuAction
+              disabled={!editorRef.current?.hasSelection}
+              onClick={() => action((editor) => editor.setSelectionVelocity(velocity))}
+            >
+              Apply velocity
+            </MenuAction>
+            <div className="my-1 border-t border-line" />
+            {editorRef.current?.availableTracks.length ? (
+              <>
+                <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  Move to track
+                </p>
+                {editorRef.current.availableTracks.map((track) => (
+                  <MenuAction key={`move-${track.id}`} onClick={() => action((editor) => editor.moveSelectionToTrack(track.id))}>
+                    {displayName(track.name)}
+                  </MenuAction>
+                ))}
+                <MenuAction onClick={() => action((editor) => editor.extractSelection() !== null)}>
+                  Extract to new track
+                </MenuAction>
+                <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  Copy to track
+                </p>
+                {editorRef.current.availableTracks.map((track) => (
+                  <MenuAction key={`copy-${track.id}`} onClick={() => action((editor) => editor.copySelectionToTrack(track.id))}>
+                    {displayName(track.name)}
+                  </MenuAction>
+                ))}
+                <div className="my-1 border-t border-line" />
+              </>
+            ) : null}
+            <MenuAction onClick={() => action((editor) => editor.deleteSelection())}>Delete</MenuAction>
+          </div>
+        </>
+      )}
     </section>
+  );
+}
+
+function MenuAction(props: { onClick: () => void; children: string; disabled?: boolean }) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={props.disabled}
+      onClick={props.onClick}
+      className="block w-full rounded-control px-2.5 py-1.5 text-left text-[13px] text-content hover:bg-raised disabled:cursor-default disabled:opacity-40"
+    >
+      {props.children}
+    </button>
   );
 }

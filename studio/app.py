@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import math
 import re
 import tempfile
+import uuid
 import wave
 import zipfile
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -19,9 +22,10 @@ import soundfile as sf
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import muscriptor.server as upstream_server
+from muscriptor.server import ExportNote as UpstreamExportNote
 from muscriptor.server import ExportRequest, create_app
 from muscriptor.tokenizer.mt3 import MT3_FULL_PLUS_GROUP_NAMES
 from muscriptor.utils.beats import BeatGrid
@@ -30,7 +34,13 @@ from muscriptor.utils.sheets import MuseScoreError, MuseScoreNotFoundError
 from muscriptor.utils.audio import _read_non_wav_file, _read_wav_file
 from studio.analysis import Key, analyze
 from studio.engrave import score_measures, write_musicxml, write_score
+from studio.musicxml_import import (
+    MusicXmlImportError,
+    embed_muscriptor_metadata,
+    parse_musicxml,
+)
 from studio.sync import build_sync
+from studio.fretboard import is_playable_group, separate_string_notes
 from studio.tab import Fretboard
 from studio.instruments import scan_instruments
 from studio.models import (
@@ -41,7 +51,13 @@ from studio.models import (
 )
 from studio.tagger import safe_tag
 from studio.tracks import base_instrument, write_midi
-from studio.projects import DATA_DIR, ProjectInUseError, ProjectNotFoundError, ProjectStore
+from studio.projects import (
+    DATA_DIR,
+    ProjectAudioMissingError,
+    ProjectInUseError,
+    ProjectNotFoundError,
+    ProjectStore,
+)
 
 HERE = Path(__file__).resolve().parent
 ORIGINAL_WEB = HERE.parent / "muscriptor" / "web_dist"
@@ -122,6 +138,10 @@ class ModelChoice(BaseModel):
     size: str
 
 
+class ScoreOnlyProjectRequest(BaseModel):
+    name: str = Field(default="Untitled score", max_length=160)
+
+
 class Onsets(BaseModel):
     onsets: list[float]
 
@@ -149,6 +169,96 @@ class AnalysisRequest(BaseModel):
     key: ChosenKey | None = None
 
 
+class StringValidationTrack(BaseModel):
+    id: str
+    tuning: Literal["guitar", "drop_d", "bass", "ukulele", "ukulele_low_g"]
+    capo: int = Field(default=0, ge=0, le=7)
+    fret_count: int = Field(default=15, ge=4, le=36)
+
+
+class StringValidationNote(BaseModel):
+    id: str
+    track_id: str
+    pitch: int = Field(ge=0, le=127)
+    start: float = Field(allow_inf_nan=False)
+    end: float = Field(allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def positive_duration(self):
+        if self.end <= self.start:
+            raise ValueError("note end must be after its start")
+        return self
+
+
+class StringValidationRequest(BaseModel):
+    tracks: list[StringValidationTrack] = Field(max_length=512)
+    notes: list[StringValidationNote] = Field(max_length=50000)
+
+
+class StringSeparationRequest(BaseModel):
+    tuning: Literal["guitar", "drop_d", "bass", "ukulele", "ukulele_low_g"]
+    capo: int = Field(default=0, ge=0, le=7)
+    fret_count: int = Field(default=15, ge=4, le=36)
+    max_polyphony: int | None = Field(default=None, ge=1, le=64)
+    max_tracks: int = Field(default=32, ge=1, le=32)
+    notes: list[StringValidationNote] = Field(max_length=50000)
+
+
+def _unplayable_overlaps(body: StringValidationRequest) -> dict[str, Any]:
+    tracks = {track.id: track for track in body.tracks}
+    by_track: dict[str, list[StringValidationNote]] = {}
+    for note in body.notes:
+        if note.track_id in tracks and note.end > note.start:
+            by_track.setdefault(note.track_id, []).append(note)
+
+    groups: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for track_id, notes in by_track.items():
+        track = tracks[track_id]
+        events: dict[float, dict[str, list[StringValidationNote]]] = {}
+        for note in notes:
+            events.setdefault(note.start, {"start": [], "end": []})["start"].append(note)
+            events.setdefault(note.end, {"start": [], "end": []})["end"].append(note)
+        active: dict[str, StringValidationNote] = {}
+        for time in sorted(events):
+            at = events[time]
+            for note in at["end"]:
+                active.pop(note.id, None)
+            for note in at["start"]:
+                active[note.id] = note
+            current = list(active.values())
+            if current and not is_playable_group(
+                [note.pitch for note in current],
+                track.tuning,
+                track.capo,
+                track.fret_count,
+            ):
+                group = tuple(sorted(active))
+                if group not in seen:
+                    seen.add(group)
+                    groups.append(list(group))
+
+    unplayable = {note_id for group in groups for note_id in group}
+    return {
+        "unplayable_note_ids": sorted(unplayable),
+        "groups": groups,
+    }
+
+
+class StudioExportNote(UpstreamExportNote):
+    """Studio-only note settings; upstream transcription/export stays unchanged."""
+
+    volume: int = Field(default=127, ge=0, le=127)
+    velocity: int = Field(default=100, ge=1, le=127)
+    track_name: str | None = Field(default=None, min_length=1, max_length=80)
+    track_id: str | None = Field(default=None, max_length=128)
+    midi_program: int | None = Field(default=None, ge=0, le=127)
+
+
+class TrackExportRequest(ExportRequest):
+    notes: list[StudioExportNote]
+
+
 class SyncNames(BaseModel):
     """What the sync data says about its files, as far as the caller knows."""
 
@@ -160,11 +270,237 @@ class SyncNames(BaseModel):
 class ScoreRequest(ExportRequest):
     """`/export`'s request, plus what the score needs."""
 
+    notes: list[StudioExportNote]
     key: ChosenKey | None = None
     chords: bool = True
     page: Literal["a4", "letter"] = "letter"
     fretboard: Fretboard | None = None
+    track_names: dict[str, str] = Field(default_factory=dict)
     sync: SyncNames | None = None
+    muscriptor_metadata: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def bounded_muscriptor_metadata(self):
+        if self.muscriptor_metadata is not None:
+            try:
+                size = len(json.dumps(self.muscriptor_metadata, allow_nan=False).encode("utf-8"))
+            except (TypeError, ValueError) as error:
+                raise ValueError("MuScriptor MusicXML metadata must be valid JSON.") from error
+            if size > 16 * 1024 * 1024:
+                raise ValueError("MuScriptor MusicXML metadata exceeds the 16 MB limit.")
+        return self
+
+
+def _score_fretboard(body: ScoreRequest) -> Fretboard | None:
+    if body.fretboard is None or body.fretboard.tab is None:
+        return body.fretboard
+    track_name = body.track_names.get(body.fretboard.tab)
+    return body.fretboard.model_copy(update={"tab_name": track_name})
+
+
+def _name_musicxml_tracks(path: Path, notes: list[StudioExportNote]) -> None:
+    """Keep the editor's track labels instead of MuseScore's GM instrument names."""
+    names = {
+        note.instrument.replace("_", " ").replace("#", " ").strip().lower(): note.track_name
+        for note in notes
+        if note.track_name
+    }
+    if not names:
+        return
+    tree = ET.parse(path)
+    root = tree.getroot()
+    parts = {part.get("id"): part for part in root.findall("part")}
+    changed = False
+    for score_part in root.iter("score-part"):
+        part = parts.get(score_part.get("id"))
+        part_name = (score_part.findtext("part-name") or "").strip().lower()
+        segments = {part_name, *(segment.strip() for segment in part_name.split(", "))}
+        match = next(
+            (name for alias, name in names.items() if alias in segments or alias in part_name),
+            None,
+        )
+        if match is None:
+            # MuseScore may use the selected display label in the first segment.
+            match = next((name for name in names.values() if name and name.lower() in part_name), None)
+        if match is None:
+            continue
+        part_title = score_part.find("part-name")
+        if part_title is not None:
+            part_title.text = match
+        abbreviation = score_part.find("part-abbreviation")
+        if abbreviation is not None:
+            abbreviation.text = match[:12]
+        for instrument_name in score_part.findall("score-instrument/instrument-name"):
+            instrument_name.text = match
+        if part is not None:
+            for instrument_name in part.findall(".//instrument-name"):
+                instrument_name.text = match
+        changed = True
+    if changed:
+        tree.write(path, encoding="utf-8", xml_declaration=True)
+
+
+def _embed_musicxml_metadata(path: Path, body: ScoreRequest) -> None:
+    if body.muscriptor_metadata is None:
+        return
+    xml = path.read_bytes()
+    track_ids_by_name: dict[str, list[str]] = {}
+    for note in body.notes:
+        if note.track_id and note.track_name:
+            ids = track_ids_by_name.setdefault(note.track_name, [])
+            if note.track_id not in ids:
+                ids.append(note.track_id)
+    used: dict[str, int] = {}
+    part_track_ids: list[str | None] = []
+    try:
+        root = ET.fromstring(xml)
+        parts = {part.get("id"): part for part in root.findall("part")}
+        for score_part in root.findall("part-list/score-part"):
+            part = parts.get(score_part.get("id"))
+            if part is None or not part.findall(".//note"):
+                continue
+            name = (score_part.findtext("part-name") or "").strip()
+            candidates = track_ids_by_name.get(name, [])
+            index = used.get(name, 0)
+            part_track_ids.append(candidates[index] if index < len(candidates) else None)
+            used[name] = index + 1
+    except ET.ParseError:
+        return
+    path.write_bytes(embed_muscriptor_metadata(xml, body.muscriptor_metadata, part_track_ids))
+
+
+def _usable_native_track_payload(value: Any) -> bool:
+    if not isinstance(value, dict) or value.get("format") != "muscriptor-track" or value.get("version") != 1:
+        return False
+    tracks = value.get("tracks")
+    notes = value.get("notes")
+    custom = value.get("customInstruments")
+    soundfonts = value.get("soundfonts")
+    source = value.get("source")
+    if (
+        not isinstance(tracks, list) or not isinstance(notes, list)
+        or not isinstance(custom, list) or not isinstance(soundfonts, list)
+        or not isinstance(source, dict) or len(tracks) > 512 or len(notes) > 1_000_000
+    ):
+        return False
+    track_ids = {
+        track.get("id")
+        for track in tracks
+        if isinstance(track, dict) and isinstance(track.get("id"), str)
+    }
+    if len(track_ids) != len(tracks):
+        return False
+    if any(
+        not isinstance(track, dict)
+        or not track.get("id")
+        or not isinstance(track.get("name"), str)
+        or not isinstance(track.get("instrument"), str)
+        or not isinstance(track.get("volume"), (int, float))
+        or not 0 <= track["volume"] <= 127
+        or any(
+            track.get(field) is not None
+            and (
+                not isinstance(track.get(field), int)
+                or not 0 <= track[field] <= 127
+            )
+            for field in ("rangeLow", "rangeHigh")
+        )
+        or (
+            track.get("maxPolyphony") is not None
+            and (
+                not isinstance(track.get("maxPolyphony"), int)
+                or not 1 <= track["maxPolyphony"] <= 64
+            )
+        )
+        for track in tracks
+    ):
+        return False
+    custom_ids = {
+        item.get("id")
+        for item in custom
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    soundfont_ids = {
+        item.get("id")
+        for item in soundfonts
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    if len(custom_ids) != len(custom) or len(soundfont_ids) != len(soundfonts):
+        return False
+    for instrument in custom:
+        if (
+            not isinstance(instrument, dict)
+            or not isinstance(instrument.get("name"), str)
+            or not isinstance(instrument.get("program"), int)
+            or not 0 <= instrument["program"] <= 127
+            or not isinstance(instrument.get("gmFallbackProgram"), int)
+            or not 0 <= instrument["gmFallbackProgram"] <= 127
+            or (
+                instrument.get("soundfontId") is not None
+                and instrument.get("soundfontId") not in soundfont_ids
+            )
+        ):
+            return False
+    for soundfont in soundfonts:
+        if (
+            not isinstance(soundfont, dict)
+            or not isinstance(soundfont.get("name"), str)
+            or not isinstance(soundfont.get("bankOffset"), int)
+        ):
+            return False
+    if any(
+        track.get("customInstrumentId") is not None
+        and track.get("customInstrumentId") not in custom_ids
+        for track in tracks
+    ):
+        return False
+    grid = source.get("beat_grid")
+    if grid is not None:
+        if not isinstance(grid, dict):
+            return False
+        for field in ("bpm", "first_downbeat", "onset_delay"):
+            value = grid.get(field)
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                return False
+        if grid["bpm"] <= 0:
+            return False
+        meter_value = grid.get("beats_per_bar")
+        if meter_value is not None and (
+            not isinstance(meter_value, (int, float))
+            or not math.isfinite(meter_value)
+            or meter_value <= 0
+        ):
+            return False
+        if grid.get("steady") is not None and not isinstance(grid.get("steady"), bool):
+            return False
+        beats = grid.get("beats")
+        if beats is not None and (
+            not isinstance(beats, list)
+            or len(beats) > 200_000
+            or any(not isinstance(beat, (int, float)) or not math.isfinite(beat) for beat in beats)
+            or any(current <= previous for previous, current in zip(beats, beats[1:]))
+        ):
+            return False
+    note_ids: set[str] = set()
+    for note in notes:
+        if not isinstance(note, dict):
+            return False
+        note_id = note.get("id")
+        start, end, pitch = note.get("start"), note.get("end"), note.get("pitch")
+        if (
+            not isinstance(note_id, str) or not note_id or note_id in note_ids
+            or note.get("trackId") not in track_ids
+            or not isinstance(note.get("instrument"), str)
+            or not isinstance(pitch, int) or not 0 <= pitch <= 127
+            or not isinstance(start, (int, float)) or not math.isfinite(start)
+            or not isinstance(end, (int, float)) or not math.isfinite(end) or end <= start
+            or ("velocity" in note and (
+                not isinstance(note["velocity"], int) or not 0 <= note["velocity"] <= 127
+            ))
+        ):
+            return False
+        note_ids.add(note_id)
+    return True
 
 
 def read_compressed(source: io.BytesIO):
@@ -263,6 +599,34 @@ def create_studio_app(
         chosen = body.key.as_key() if body.key else None
         return await asyncio.to_thread(analyze, shown, body.beat_grid, chosen)
 
+    @api.post("/analysis/string-playability")
+    async def string_playability(body: StringValidationRequest):
+        """Find overlapping note groups that cannot be played on their assigned strings."""
+        return await asyncio.to_thread(_unplayable_overlaps, body)
+
+    @api.post("/analysis/separate-strings")
+    async def separate_strings(body: StringSeparationRequest):
+        return await asyncio.to_thread(
+            separate_string_notes,
+            [note.model_dump() for note in body.notes],
+            body.tuning,
+            body.capo,
+            body.fret_count,
+            body.max_polyphony,
+            body.max_tracks,
+        )
+
+    @api.post("/import/musicxml")
+    async def import_musicxml(file: Annotated[UploadFile, File()]):
+        filename = file.filename or "score.musicxml"
+        if Path(filename).suffix.lower() not in {".xml", ".musicxml", ".mxl"}:
+            raise HTTPException(status_code=400, detail="Choose a MusicXML or MXL file.")
+        data = await file.read(32 * 1024 * 1024 + 1)
+        try:
+            return await asyncio.to_thread(parse_musicxml, data, filename)
+        except MusicXmlImportError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     def request_grid(body: ExportRequest) -> BeatGrid | None:
         if body.beat_grid is None:
             return None
@@ -271,10 +635,18 @@ def create_studio_app(
         return BeatGrid(**fields, beats=None if beats is None else np.asarray(beats))
 
     @api.post("/export")
-    async def export_midi(body: ExportRequest):
+    async def export_midi(body: TrackExportRequest):
         """Upstream's `/export`, which also knows tracks split from one instrument."""
+        bases = {base_instrument(n.instrument) for n in body.notes}
         unknown = sorted(
-            {base_instrument(n.instrument) for n in body.notes} - MT3_FULL_PLUS_GROUP_NAMES.keys()
+            base
+            for base in bases
+            if base not in MT3_FULL_PLUS_GROUP_NAMES
+            and not (
+                base.startswith("program_")
+                and base.removeprefix("program_").isdigit()
+                and 0 <= int(base.removeprefix("program_")) <= 127
+            )
         )
         if unknown:
             raise HTTPException(
@@ -397,8 +769,10 @@ def create_studio_app(
                     body.beat_grid is not None,
                     body.key.as_key() if body.key else None,
                     body.chords,
-                    body.fretboard,
+                    _score_fretboard(body),
                 )
+                _name_musicxml_tracks(out, body.notes)
+                _embed_musicxml_metadata(out, body)
                 return out.read_bytes()
 
         try:
@@ -422,8 +796,10 @@ def create_studio_app(
                     body.beat_grid is not None,
                     body.key.as_key() if body.key else None,
                     body.chords,
-                    body.fretboard,
+                    _score_fretboard(body),
                 )
+                _name_musicxml_tracks(out, body.notes)
+                _embed_musicxml_metadata(out, body)
                 name = (body.sync.score_filename if body.sync else None) or "score.musicxml"
                 # Decoded from bytes, as text mode would change the line endings
                 # and with them the hash.
@@ -453,8 +829,10 @@ def create_studio_app(
                     body.beat_grid is not None,
                     body.key.as_key() if body.key else None,
                     body.chords,
-                    body.fretboard,
+                    _score_fretboard(body),
                 ) or {}
+                _name_musicxml_tracks(out, body.notes)
+                _embed_musicxml_metadata(out, body)
                 starts, end = score_measures(out)
                 xml = out.read_text(encoding="utf-8")
             times = transport_seconds(body, starts + [end])
@@ -488,10 +866,12 @@ def create_studio_app(
                     body.key.as_key() if body.key else None,
                     body.chords,
                     body.page,
-                    body.fretboard,
+                    _score_fretboard(body),
                 )
                 musicxml = Path(tmp) / "score.musicxml"
                 if musicxml.is_file():
+                    _name_musicxml_tracks(musicxml, body.notes)
+                    _embed_musicxml_metadata(musicxml, body)
                     sync = Path(tmp) / "score.sync.json"
                     sync.write_text(json.dumps(sync_data(body, musicxml, musicxml.name)), encoding="utf-8")
                     written.append(sync)
@@ -526,6 +906,8 @@ def create_studio_app(
 
         try:
             return Response(content=await asyncio.to_thread(cut), media_type="audio/wav")
+        except ProjectAudioMissingError as e:
+            raise HTTPException(status_code=404, detail="project has no source audio") from e
         except ProjectNotFoundError as e:
             raise HTTPException(status_code=404, detail="no such project") from e
 
@@ -536,6 +918,122 @@ def create_studio_app(
     ):
         name = file.filename or "audio"
         return await asyncio.to_thread(store.create, name, file.file, model=model)
+
+    @api.post("/projects/score-only")
+    async def create_score_only_project(body: ScoreOnlyProjectRequest):
+        return await asyncio.to_thread(store.create_score_only, body.name)
+
+    @api.post("/projects/from-musicxml")
+    async def create_project_from_musicxml(
+        file: Annotated[UploadFile, File()],
+        name: Annotated[str, Form()] = "Untitled score",
+    ):
+        filename = file.filename or "score.musicxml"
+        if Path(filename).suffix.lower() not in {".xml", ".musicxml", ".mxl"}:
+            raise HTTPException(status_code=400, detail="Choose a MusicXML or MXL file.")
+        data = await file.read(32 * 1024 * 1024 + 1)
+        try:
+            parsed = await asyncio.to_thread(parse_musicxml, data, filename)
+        except MusicXmlImportError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+        tempo_map = parsed["tempo_map"]
+        initial_bpm = tempo_map[0]["bpm"] if tempo_map else 120.0
+        if tempo_map and tempo_map[0]["beat"] > 0:
+            tempo_map = [{"beat": 0.0, "bpm": initial_bpm}, *tempo_map]
+
+        def seconds_at(beat: float) -> float:
+            elapsed = 0.0
+            current_beat = 0.0
+            current_bpm = initial_bpm
+            for change in tempo_map:
+                change_beat = change["beat"]
+                if change_beat <= current_beat:
+                    current_bpm = change["bpm"]
+                    continue
+                if beat <= change_beat:
+                    return elapsed + (beat - current_beat) * 60 / current_bpm
+                elapsed += (change_beat - current_beat) * 60 / current_bpm
+                current_beat = change_beat
+                current_bpm = change["bpm"]
+            return elapsed + (beat - current_beat) * 60 / current_bpm
+
+        parts = parsed["parts"]
+        tracks: list[dict[str, Any]] = []
+        notes: list[dict[str, Any]] = []
+        duration = 0.0
+        for part in parts:
+            track_id = uuid.uuid4().hex
+            instrument = ("drums" if part["drums"] else f"program_{part['program']}") + f"#musicxml-{track_id[:10]}"
+            tracks.append({
+                "id": track_id,
+                "name": part["name"],
+                "instrument": instrument,
+                "volume": 127,
+            })
+            for note in part["notes"]:
+                start = seconds_at(note["start"])
+                end = seconds_at(note["end"])
+                notes.append({
+                    "id": uuid.uuid4().hex,
+                    "trackId": track_id,
+                    "instrument": instrument,
+                    "pitch": note["pitch"],
+                    "start": start,
+                    "end": end,
+                    "velocity": 100,
+                })
+                duration = max(duration, end)
+
+        beats = None
+        if duration > 0 and math.ceil(max((part["end"] for part in parts), default=0)) <= 100_000:
+            final_beat = math.ceil(max(part["end"] for part in parts))
+            beats = [seconds_at(float(beat)) for beat in range(final_beat + 1)]
+        grid = {
+            "bpm": initial_bpm,
+            "beats_per_bar": parsed["beats_per_bar"],
+            "first_downbeat": 0.0,
+            "onset_delay": 0.0,
+            "steady": len({change["bpm"] for change in tempo_map}) <= 1,
+            "beats": beats,
+        }
+        extension = parsed["muscriptor_metadata"]
+        native_metadata = extension if _usable_native_track_payload(extension) else None
+        if native_metadata:
+            tracks = native_metadata["tracks"]
+            notes = native_metadata["notes"]
+            source = native_metadata["source"]
+            source_grid = source.get("beat_grid")
+            if isinstance(source_grid, dict) and isinstance(source_grid.get("bpm"), (int, float)):
+                grid = source_grid
+            duration = max(
+                (note["end"] - (grid.get("onset_delay", 0) if isinstance(grid, dict) else 0) for note in notes),
+                default=0.0,
+            )
+            duration = max(0.0, duration)
+            meter = source.get("meter")
+            key = source.get("key")
+            if isinstance(meter, (int, float)) and meter > 0:
+                parsed["beats_per_bar"] = meter
+            if isinstance(key, dict) and isinstance(key.get("tonic"), int) and key.get("mode") in {"major", "minor"}:
+                parsed["key"] = key
+        project_fields = {
+            "notes": notes,
+            "tracks": tracks,
+            "beat_grid": grid,
+            "meter": parsed["beats_per_bar"],
+            "time_signatures": native_metadata["source"].get("time_signatures", parsed["time_signatures"])
+            if native_metadata else parsed["time_signatures"],
+            "key_signatures": native_metadata["source"].get("key_signatures", parsed["key_signatures"])
+            if native_metadata else parsed["key_signatures"],
+            "tempo_map": native_metadata["source"].get("tempo_map", tempo_map)
+            if native_metadata else tempo_map,
+            "key": parsed["key"],
+            "customInstruments": native_metadata["customInstruments"] if native_metadata else [],
+            "soundfonts": native_metadata["soundfonts"] if native_metadata else [],
+            "duration": duration,
+        }
+        return await asyncio.to_thread(store.create_score_only, name, **project_fields)
 
     @api.get("/projects")
     async def list_projects():
@@ -577,6 +1075,8 @@ def create_studio_app(
     async def project_audio(project_id: str):
         try:
             path, media_type = await asyncio.to_thread(store.audio_path, project_id)
+        except ProjectAudioMissingError as e:
+            raise HTTPException(status_code=404, detail="project has no source audio") from e
         except ProjectNotFoundError as e:
             raise HTTPException(status_code=404, detail="no such project") from e
         return FileResponse(path, media_type=media_type)
@@ -596,6 +1096,8 @@ def create_studio_app(
 
         try:
             data = await asyncio.to_thread(build)
+        except ProjectAudioMissingError as e:
+            raise HTTPException(status_code=404, detail="project has no source audio") from e
         except ProjectNotFoundError as e:
             raise HTTPException(status_code=404, detail="no such project") from e
         return Response(content=data, media_type="audio/mpeg")

@@ -1,7 +1,11 @@
 import * as Tone from "tone";
+import { MIDIControllers } from "spessasynth_core";
 import { WorkletSynthesizer } from "spessasynth_lib";
+import type { CustomInstrument } from "./api";
 import { baseInstrument } from "./instruments";
 import type { Click } from "./metronome";
+import { loadSoundFont } from "./soundfonts";
+import { playbackPreset } from "./customInstruments";
 import workletUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url";
 
 /**
@@ -64,7 +68,14 @@ const GM_PROGRAM: Record<string, number> = {
  */
 export const INSTRUMENT_ORDER: string[] = [...Object.keys(GM_PROGRAM), "drums"];
 
-/** Velocity used for every synthesized note. */
+function gmProgram(instrument: string): number {
+  const base = baseInstrument(instrument);
+  const imported = /^program_(\d{1,3})$/.exec(base);
+  if (imported) return Math.min(127, Number(imported[1]));
+  return GM_PROGRAM[base] ?? 0;
+}
+
+/** Default velocity for synthesized notes without an explicit attack strength. */
 const NOTE_VELOCITY = 100;
 
 type NoteOpts = {
@@ -72,6 +83,7 @@ type NoteOpts = {
   pitch: number;
   start: number;
   end: number;
+  velocity?: number;
 };
 
 /** Fade at each end of a looped pass of the audio, so the join doesn't click. */
@@ -90,6 +102,8 @@ const WARM_DRUM_CHANNEL = 15;
 /** Notes on a channel added past the first 16 made no sound, so these are shared out. */
 const INSTRUMENT_CHANNELS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13];
 
+type CustomPlayback = CustomInstrument & { bankOffset: number };
+
 export class AudioEngine {
   private ctx!: AudioContext;
   private synth: WorkletSynthesizer | null = null;
@@ -97,6 +111,13 @@ export class AudioEngine {
   private pendingNotes: NoteOpts[] = [];
   /** MIDI channel assigned to each instrument group. */
   private channels = new Map<string, number>();
+  private channelPresets = new Map<string, string>();
+  private customRoutes = new Map<string, CustomPlayback>();
+  private customSoundbanks = new Map<string, Promise<boolean>>();
+  private loadedSoundbanks = new Set<string>();
+  private failedSoundbanks = new Set<string>();
+  private scheduleEpoch = 0;
+  private soundfontErrorHandler: ((id: string, message: string) => void) | null = null;
   /** The instrument {@link WARM_CHANNEL} is set to. */
   private warmInstrument: string | null = null;
   /** `instrument:pitch` pairs already warmed (the synth caches per-pitch voices). */
@@ -113,6 +134,7 @@ export class AudioEngine {
   private wavPanner: StereoPannerNode;
   private midiPanner: StereoPannerNode;
   private mutedInstruments = new Set<string>();
+  private instrumentVolumes = new Map<string, number>();
   /** The section playback repeats, or null. */
   private loop: { start: number; end: number } | null = null;
   /** The transport tick the loop starts on. */
@@ -187,6 +209,7 @@ export class AudioEngine {
     synth.midiChannels[WARM_DRUM_CHANNEL]?.setSystemParameter("gain", 0);
     synth.midiChannels[WARM_DRUM_CHANNEL]?.setDrums(true);
     this.synth = synth;
+    this.preloadCustomSoundfonts();
     const queued = this.pendingNotes;
     this.pendingNotes = [];
     for (const n of queued) this.scheduleNoteRaw(n);
@@ -240,18 +263,79 @@ export class AudioEngine {
     }
   }
 
-  /** Get (or assign) the MIDI channel for an instrument group. */
-  private channelFor(instrument: string): number {
+  /** Use project-owned, playback-only definitions without changing note classes. */
+  setCustomInstrumentRoutes(routes: Record<string, CustomPlayback>) {
+    this.customRoutes = new Map(Object.entries(routes));
+    this.preloadCustomSoundfonts();
+  }
+
+  private preloadCustomSoundfonts() {
+    if (!this.synth) return;
+    for (const route of this.customRoutes.values()) {
+      if (route.soundfontId) void this.ensureCustomSoundbank(route, this.scheduleEpoch);
+    }
+  }
+
+  setSoundfontErrorHandler(handler: ((id: string, message: string) => void) | null) {
+    this.soundfontErrorHandler = handler;
+  }
+
+  private async ensureCustomSoundbank(route: CustomPlayback, epoch: number): Promise<boolean> {
+    const id = route.soundfontId;
+    if (!id) return false;
+    if (this.loadedSoundbanks.has(id)) return true;
+    if (this.failedSoundbanks.has(id)) return false;
+    let loading = this.customSoundbanks.get(id);
+    if (!loading) {
+      loading = (async () => {
+        try {
+          const bytes = await loadSoundFont(id);
+          if (epoch !== this.scheduleEpoch || !this.synth) return false;
+          await this.synth.soundBankManager.addSoundBank(bytes, id, route.bankOffset);
+          this.loadedSoundbanks.add(id);
+          return true;
+        } catch (e) {
+          this.failedSoundbanks.add(id);
+          const message = e instanceof Error ? e.message : String(e);
+          this.soundfontErrorHandler?.(id, message);
+          return false;
+        } finally {
+          this.customSoundbanks.delete(id);
+        }
+      })();
+      this.customSoundbanks.set(id, loading);
+    }
+    return loading;
+  }
+
+  private presetKey(instrument: string, route: CustomPlayback | undefined, loaded: boolean): string {
+    const preset = route
+      ? playbackPreset(route, loaded)
+      : { bankMSB: 0, bankLSB: 0, program: gmProgram(instrument) };
+    return `${instrument}:${route?.soundfontId ?? "gm"}:${preset.bankMSB}:${preset.bankLSB}:${preset.program}`;
+  }
+
+  /** Get (or assign) a MIDI channel and keep its selected preset current. */
+  private channelFor(instrument: string, route?: CustomPlayback, customLoaded = false): number {
     let ch = this.channels.get(instrument);
-    if (ch !== undefined) return ch;
     const synth = this.synth!;
-    if (instrument === "drums") {
+    if (ch === undefined && instrument === "drums") {
       ch = DRUM_CHANNEL;
-    } else {
+    } else if (ch === undefined) {
       ch = this.freeChannel();
-      synth.programChange(ch, GM_PROGRAM[baseInstrument(instrument)] ?? 0);
+    }
+    const key = this.presetKey(instrument, route, customLoaded);
+    if (this.channelPresets.get(instrument) !== key && ch !== DRUM_CHANNEL) {
+      const preset = route
+        ? playbackPreset(route, customLoaded)
+        : { bankMSB: 0, bankLSB: 0, program: gmProgram(instrument) };
+      synth.controllerChange(ch, MIDIControllers.bankSelect, preset.bankMSB);
+      synth.controllerChange(ch, MIDIControllers.bankSelectLSB, preset.bankLSB);
+      synth.programChange(ch, preset.program);
+      this.channelPresets.set(instrument, key);
     }
     synth.midiChannels[ch]?.setSystemParameter("isMuted", this.mutedInstruments.has(instrument));
+    synth.controllerChange(ch, MIDIControllers.mainVolume, this.instrumentVolumes.get(instrument) ?? 127);
     this.channels.set(instrument, ch);
     return ch;
   }
@@ -286,17 +370,29 @@ export class AudioEngine {
    * channel then plays warm. Velocity must match playback
    * ({@link NOTE_VELOCITY}).
    */
-  private warmNote(instrument: string, pitch: number) {
-    const key = `${instrument}:${pitch}`;
+  private warmNote(
+    instrument: string,
+    pitch: number,
+    velocity = NOTE_VELOCITY,
+    route?: CustomPlayback,
+    customLoaded = false,
+  ) {
+    const preset = this.presetKey(instrument, route, customLoaded);
+    const key = `${preset}:${pitch}:${velocity}`;
     if (this.warmedNotes.has(key)) return;
     this.warmedNotes.add(key);
     const synth = this.synth!;
     const ch = instrument === "drums" ? WARM_DRUM_CHANNEL : WARM_CHANNEL;
-    if (ch === WARM_CHANNEL && this.warmInstrument !== instrument) {
-      synth.programChange(ch, GM_PROGRAM[baseInstrument(instrument)] ?? 0);
-      this.warmInstrument = instrument;
+    if (ch === WARM_CHANNEL && this.warmInstrument !== preset) {
+      const selected = route
+        ? playbackPreset(route, customLoaded)
+        : { bankMSB: 0, bankLSB: 0, program: gmProgram(instrument) };
+      synth.controllerChange(ch, MIDIControllers.bankSelect, selected.bankMSB);
+      synth.controllerChange(ch, MIDIControllers.bankSelectLSB, selected.bankLSB);
+      synth.programChange(ch, selected.program);
+      this.warmInstrument = preset;
     }
-    synth.noteOn(ch, pitch, NOTE_VELOCITY);
+    synth.noteOn(ch, pitch, velocity);
     synth.noteOff(ch, pitch);
   }
 
@@ -307,6 +403,16 @@ export class AudioEngine {
     const ch = this.channels.get(instrument);
     if (ch !== undefined) {
       this.synth?.midiChannels[ch]?.setSystemParameter("isMuted", muted);
+    }
+  }
+
+  /** Set one track's MIDI CC7 volume without changing its note velocities. */
+  setInstrumentVolume(instrument: string, volume: number) {
+    const level = Math.max(0, Math.min(127, Math.round(volume)));
+    this.instrumentVolumes.set(instrument, level);
+    const ch = this.channels.get(instrument);
+    if (ch !== undefined) {
+      this.synth?.controllerChange(ch, MIDIControllers.mainVolume, level);
     }
   }
 
@@ -442,15 +548,25 @@ export class AudioEngine {
     this.seek(Tone.getTransport().seconds);
   }
 
-  private scheduleNoteRaw(opts: NoteOpts) {
+  private scheduleNoteRaw(opts: NoteOpts, epoch = this.scheduleEpoch) {
     if (!this.synth) {
       this.pendingNotes.push(opts);
       return;
     }
+    const custom = this.customRoutes.get(opts.instrument);
+    if (custom?.soundfontId && !this.loadedSoundbanks.has(custom.soundfontId) &&
+      !this.failedSoundbanks.has(custom.soundfontId)) {
+      void this.ensureCustomSoundbank(custom, epoch).then(() => {
+        if (epoch === this.scheduleEpoch) this.scheduleNoteRaw(opts, epoch);
+      });
+      return;
+    }
     if (this.loop && !this.belongsToLoop(opts.start)) return;
     const synth = this.synth;
-    const channel = this.channelFor(opts.instrument);
-    this.warmNote(opts.instrument, opts.pitch);
+    const customLoaded = Boolean(custom?.soundfontId && this.loadedSoundbanks.has(custom.soundfontId));
+    const channel = this.channelFor(opts.instrument, custom, customLoaded);
+    const velocity = Math.max(1, Math.min(127, Math.round(opts.velocity ?? NOTE_VELOCITY)));
+    this.warmNote(opts.instrument, opts.pitch, velocity, custom, customLoaded);
     // A note crossing the end of a loop stops there, not in the next pass.
     const end = this.loop ? Math.min(opts.end, this.loop.end) : opts.end;
     const start = this.loop ? Math.max(opts.start, this.loop.start) : opts.start;
@@ -459,7 +575,7 @@ export class AudioEngine {
     // through lets the worklet apply both events sample-accurately. Pairing
     // the noteOff with its noteOn also guarantees no stuck notes.
     this.at((time) => {
-      synth.noteOn(channel, opts.pitch, NOTE_VELOCITY, { time });
+      synth.noteOn(channel, opts.pitch, velocity, { time });
       synth.noteOff(channel, opts.pitch, { time: time + duration });
     }, start);
   }
@@ -490,6 +606,7 @@ export class AudioEngine {
 
   /** Jump the transport to `seconds`, re-scheduling notes from that point. */
   seek(seconds: number) {
+    this.scheduleEpoch++;
     const t = Tone.getTransport();
     const wasPlaying = t.state === "started";
     let target = Math.max(0, seconds);
@@ -557,6 +674,7 @@ export class AudioEngine {
 
   /** Wipe scheduled state for a brand-new transcription. */
   reset() {
+    this.scheduleEpoch++;
     this.stop();
     this.loop = null;
     Tone.getTransport().loop = false;
@@ -568,11 +686,20 @@ export class AudioEngine {
     this.wavBuffer = null;
     // The instrument list is rebuilt from scratch, so unmute everything.
     this.mutedInstruments.clear();
+    this.instrumentVolumes.clear();
     for (const ch of this.channels.values()) {
       this.synth?.midiChannels[ch]?.setSystemParameter("isMuted", false);
     }
     // The next song's instruments need them.
     this.channels.clear();
+    this.channelPresets.clear();
+    this.customRoutes.clear();
+    this.customSoundbanks.clear();
+    for (const id of this.loadedSoundbanks) void this.synth?.soundBankManager.deleteSoundBank(id);
+    this.loadedSoundbanks.clear();
+    this.failedSoundbanks.clear();
+    this.warmedNotes.clear();
+    this.warmInstrument = null;
   }
 
   /** Remember the auto-stop time and schedule it for the current run. */
@@ -597,7 +724,7 @@ export class AudioEngine {
 
   /** Duration of the decoded source audio in seconds, or 0 if not yet loaded. */
   get duration(): number {
-    return this.wavBuffer?.duration ?? 0;
+    return Math.max(this.wavBuffer?.duration ?? 0, this.autoStopAt ?? 0);
   }
 
   get state(): "started" | "stopped" | "paused" {

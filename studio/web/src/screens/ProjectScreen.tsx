@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChosenKey } from "../api";
+import { api, type ChosenKey, type ImportedMusicXmlPart, type ProjectDoc, type ProjectNote, type ProjectTrack } from "../api";
 import type { AudioEngine } from "../audio";
 import { ExportPanel } from "../components/ExportPanel";
+import { InstrumentAnalysisDialog } from "../components/InstrumentAnalysisDialog";
+import { CleanupDialog } from "../components/CleanupDialog";
+import { CustomInstrumentDialog } from "../components/CustomInstrumentDialog";
+import { InstrumentRangeDialog } from "../components/InstrumentRangeDialog";
 import { InstrumentDialog } from "../components/InstrumentDialog";
+import { MusicXmlImportDialog } from "../components/MusicXmlImportDialog";
+import { TrackTransferDialog } from "../components/TrackTransferDialog";
 import { InstrumentPanel } from "../components/Instruments";
 import { PianoRollCanvas } from "../components/PianoRollCanvas";
 import { RetranscribeDialog } from "../components/RetranscribeDialog";
 import { ScoreView } from "../components/ScoreView";
+import { SongTransposeDialog } from "../components/SongTransposeDialog";
 import { RollScrollbar } from "../components/RollScrollbar";
 import { EditControls, RollToolbar } from "../components/Toolbar";
 import { TopBar } from "../components/TopBar";
@@ -23,9 +30,24 @@ import {
   type PianoRoll,
 } from "../pianoroll";
 import { upcomingColor } from "../colors";
-import { nextTrackName } from "../instruments";
+import { displayName, nextTrackName } from "../instruments";
+import {
+  customInstrumentIdFromTarget,
+  customTrackInstrument,
+} from "../customInstruments";
 import { ProgressEstimator } from "../progress";
 import { audibleNotes } from "../score";
+import { defaultInstrumentRange, notesOutOfRange } from "../editor/instrumentRanges";
+import { notesExceedingPolyphony } from "../editor/polyphony";
+import { separateTrackPatch } from "../editor/trackOperations";
+import { stringTuningForTrack } from "../editor/stringTuning";
+import type { SeparationResult } from "../editor/voiceSeparation";
+import {
+  musicXmlBeatGrid,
+  prepareMusicXmlImport,
+  type MusicXmlImportSettings,
+} from "../editor/musicXmlImport";
+import { prepareTrackImport, type NativeTrackFile } from "../editor/trackFile";
 
 const DISPLAY_KEY = "studio.display";
 const VIEW_KEY = "studio.view";
@@ -96,9 +118,20 @@ export function ProjectScreen({
     notice,
   } = project;
   const editorRef = project.editor;
+  const [playbackWarning, setPlaybackWarning] = useState<string | null>(null);
+  const [validationWarning, setValidationWarning] = useState<string | null>(null);
+
+  useEffect(() => {
+    audio.setSoundfontErrorHandler((id, message) => {
+      const name = doc?.soundfonts?.find((soundfont) => soundfont.id === id)?.name ?? "Custom SoundFont";
+      setPlaybackWarning(`${name} is unavailable; using its General MIDI fallback. ${message}`);
+    });
+    return () => audio.setSoundfontErrorHandler(null);
+  }, [audio, doc?.soundfonts]);
 
   const [muted, setMuted] = useState<Set<string>>(new Set());
   const [chosenSolo, setSolo] = useState<Set<string>>(new Set());
+  const [volumes, setVolumes] = useState<Record<string, number>>({});
   const [display, setDisplay] = useState(loadDisplay);
   const [editing, setEditing] = useState(false);
   const [snap, setSnap] = useState(true);
@@ -108,6 +141,13 @@ export function ProjectScreen({
   const [range, setRange] = useState<Range | null>(null);
   const [loopOn, setLoopOn] = useState(false);
   const [showExport, setShowExport] = useState(false);
+  const [showMusicXmlImport, setShowMusicXmlImport] = useState(false);
+  const [showTrackTransfer, setShowTrackTransfer] = useState(false);
+  const [showTranspose, setShowTranspose] = useState(false);
+  const [showRanges, setShowRanges] = useState(false);
+  const [analysisTrackId, setAnalysisTrackId] = useState<string | null>(null);
+  const [showCleanup, setShowCleanup] = useState(false);
+  const [showCustomInstrument, setShowCustomInstrument] = useState(false);
   const [redo, setRedo] = useState<"all" | "range" | null>(null);
   const [chosenView, setChosenView] = useState(loadView);
   // Live notes arrive on the roll, so the score waits for the finished project.
@@ -145,6 +185,20 @@ export function ProjectScreen({
       notes.length ? [...new Set(notes.map((n) => n.instrument))] : liveNames,
     [notes, liveNames],
   );
+  const trackIds = useMemo(
+    () => Object.fromEntries((doc?.tracks ?? []).map((track) => [track.instrument, track.id])),
+    [doc?.tracks],
+  );
+  const trackLabels = useMemo(
+    () => Object.fromEntries((doc?.tracks ?? []).map((track) => [track.instrument, track.name])),
+    [doc?.tracks],
+  );
+  const customTracks = useMemo(
+    () => Object.fromEntries((doc?.tracks ?? [])
+      .filter((track) => track.customInstrumentId)
+      .map((track) => [track.customInstrumentId!, track.instrument])),
+    [doc?.tracks],
+  );
   // A solo on a track that's gone would silence the rest, with no button left
   // to end it. It comes back if an undo brings the track back.
   const solo = useMemo(
@@ -152,8 +206,31 @@ export function ProjectScreen({
     [chosenSolo, names],
   );
 
+  useEffect(() => {
+    setVolumes(
+      Object.fromEntries(
+        (doc?.tracks ?? []).map((track) => [
+          track.instrument,
+          track.volume ?? doc?.trackVolumes?.[track.instrument] ?? 127,
+        ]),
+      ),
+    );
+  }, [doc?.id, doc?.tracks]);
+
+  useEffect(() => {
+    setMuted(new Set((doc?.tracks ?? []).filter((track) => track.muted).map((track) => track.instrument)));
+    setSolo(new Set());
+  }, [doc?.id]);
+
   // The score shows what playback lets through.
   const scoreNotes = useMemo(() => audibleNotes(notes, muted, solo), [notes, muted, solo]);
+  const outOfRangeIds = useMemo(
+    () => new Set(notesOutOfRange(notes, doc?.tracks ?? []).map((note) => note.id)),
+    [notes, doc?.tracks],
+  );
+  useEffect(() => {
+    rollRef.current?.setOutOfRangeNotes(outOfRangeIds);
+  }, [outOfRangeIds]);
   // Tracks that can take tab: pitched ones in the score, most notes first.
   const tabTracks = useMemo(() => {
     const counts = new Map<string, number>();
@@ -194,9 +271,10 @@ export function ProjectScreen({
     for (const name of names) {
       const silent = solo.size > 0 ? !solo.has(name) : muted.has(name);
       audio.setInstrumentMuted(name, silent);
+      audio.setInstrumentVolume(name, volumes[name] ?? 127);
       rollRef.current?.setInstrumentMuted(name, silent);
     }
-  }, [audio, names, muted, solo]);
+  }, [audio, names, muted, solo, volumes]);
 
   useEffect(() => {
     rollRef.current?.setDisplay(display);
@@ -241,32 +319,80 @@ export function ProjectScreen({
   const changeTrack = (from: string, to: string) => {
     const store = project.store.current;
     if (!store) return;
-    const merged = names.includes(to);
+    const sourceTrack = store.tracks.find((track) => track.instrument === from);
+    const customId = customInstrumentIdFromTarget(to);
+    const customInstrument = customId
+      ? doc?.customInstruments?.find((instrument) => instrument.id === customId)
+      : undefined;
+    if (customId && (!customInstrument || sourceTrack?.customInstrumentId === customId)) return;
+    const targetInstrument = customInstrument ? customTrackInstrument(customInstrument.id) : to;
+    const targetTrack = customInstrument
+      ? store.tracks.find((track) => track.customInstrumentId === customInstrument.id && track.id !== sourceTrack?.id)
+      : store.tracks.find((track) => track.instrument === to && track.id !== sourceTrack?.id);
+    const merged = targetTrack !== undefined;
+    if (sourceTrack?.instrument === targetInstrument && !merged) return;
     const wasMuted = muted.has(from);
     const wasSolo = solo.has(from);
     const hadTab = doc?.fretboard?.tab === from;
+    const sourceDefaultRange = defaultInstrumentRange(from);
+    const targetDefaultRange = defaultInstrumentRange(targetInstrument);
+    const keepDefaultRange =
+      sourceTrack &&
+      sourceDefaultRange &&
+      sourceTrack.rangeLow === sourceDefaultRange.low &&
+      sourceTrack.rangeHigh === sourceDefaultRange.high;
     // Mutes, solos and the tab follow the track, and come back with an undo.
     // The tab follows a renamed track; a merged one has no part of its own.
     const forward = () => {
-      setMuted((m) => movedFlag(m, from, to, merged));
-      setSolo((s) => movedFlag(s, from, to, merged));
-      if (hadTab) project.moveTab(from, merged ? null : to);
+      setMuted((m) => movedFlag(m, from, targetInstrument, merged));
+      setSolo((s) => movedFlag(s, from, targetInstrument, merged));
+      if (hadTab) project.moveTab(from, merged ? null : targetInstrument);
     };
     store.apply({
-      ...changeInstrument(store.notes, from, to),
+      ...changeInstrument(store.notes, from, targetInstrument, targetTrack?.id),
+      ...(sourceTrack && targetTrack
+        ? { removeTrack: [sourceTrack] }
+        : sourceTrack
+          ? {
+              updateTrack: [
+                {
+                  before: sourceTrack,
+                  after: (() => {
+                    const { customInstrumentId: _oldCustomId, ...withoutCustom } = sourceTrack;
+                    return {
+                      ...withoutCustom,
+                      name: customInstrument?.name ?? displayName(to),
+                      instrument: targetInstrument,
+                      ...(customInstrument ? { customInstrumentId: customInstrument.id } : {}),
+                      rangeLow: customInstrument
+                        ? customInstrument.rangeLow
+                        : keepDefaultRange
+                          ? targetDefaultRange?.low ?? null
+                          : sourceTrack.rangeLow,
+                      rangeHigh: customInstrument
+                        ? customInstrument.rangeHigh
+                        : keepDefaultRange
+                          ? targetDefaultRange?.high ?? null
+                          : sourceTrack.rangeHigh,
+                    };
+                  })(),
+                },
+              ],
+            }
+          : {}),
       effect: {
         redo: forward,
         undo: () => {
           setMuted((m) => restoredFlag(m, from, to, merged, wasMuted));
           setSolo((s) => restoredFlag(s, from, to, merged, wasSolo));
-          if (hadTab) project.moveTab(merged ? null : to, from);
+          if (hadTab) project.moveTab(merged ? null : targetInstrument, from);
         },
       },
     });
     forward();
     if (active === from) {
-      setActive(to);
-      editorRef.current?.setActive(to);
+      setActive(targetInstrument);
+      editorRef.current?.setActive(targetInstrument);
     }
   };
 
@@ -301,6 +427,98 @@ export function ProjectScreen({
     if (editor.finishSplit({ undo: () => follow(false), redo: () => follow(true) })) follow(true);
   };
 
+  const setTrackPolyphony = (trackId: string, value: number | null) => {
+    const store = project.store.current;
+    const track = store?.getTrack(trackId);
+    if (!store || !track || track.maxPolyphony === value) return;
+    store.apply({
+      updateTrack: [{
+        before: track,
+        after: { ...track, maxPolyphony: value },
+      }],
+    });
+  };
+
+  const selectExcessiveNotes = (trackId: string) => {
+    const store = project.store.current;
+    if (!store) return;
+    editorRef.current?.selectNotes(
+      notesExceedingPolyphony(store.notes, store.tracks, doc?.customInstruments ?? [], trackId)
+        .map((note) => note.id),
+    );
+  };
+
+  const selectUnplayableNotes = async (trackId: string) => {
+    const store = project.store.current;
+    const track = store?.getTrack(trackId);
+    if (!doc || !store || !track) return;
+    const tuning = stringTuningForTrack(track, doc);
+    if (!tuning) {
+      setValidationWarning(`${track.name} has no supported string tuning for playability checks.`);
+      return;
+    }
+    setValidationWarning(null);
+    try {
+      const report = await api.stringPlayability(
+        [{ id: track.id, tuning: tuning.tuning, capo: tuning.capo, fret_count: tuning.fretCount }],
+        store.notes
+          .filter((note) => (note.trackId ?? note.instrument) === track.id)
+          .map((note) => ({
+            id: note.id,
+            track_id: track.id,
+            pitch: note.pitch,
+            start: note.start,
+            end: note.end,
+          })),
+      );
+      editorRef.current?.selectNotes(report.unplayable_note_ids);
+      setValidationWarning(
+        report.unplayable_note_ids.length
+          ? `${report.unplayable_note_ids.length} notes in unplayable string combinations selected. Notes were not changed.`
+          : `No unplayable string combinations found for ${track.name}.`,
+      );
+    } catch (reason) {
+      setValidationWarning(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+
+  const applySeparation = (
+    trackId: string,
+    result: SeparationResult,
+    destination: ProjectTrack,
+    name: string,
+    preserveBackup: boolean,
+  ): boolean => {
+    const store = project.store.current;
+    const source = store?.getTrack(trackId);
+    if (!store || !source) return false;
+    const patch = separateTrackPatch(
+      store.notes,
+      store.tracks,
+      source,
+      result.groups,
+      destination,
+      name,
+      preserveBackup,
+    );
+    if (!patch.update?.length || !patch.addTrack?.length && !patch.updateTrack?.length) return false;
+    const backup = patch.addTrack?.find((track) => track.muted);
+    const effect = backup
+      ? {
+          redo: () => setMuted((current) => withName(current, backup.instrument, true)),
+          undo: () => setMuted((current) => withName(current, backup.instrument, false)),
+        }
+      : undefined;
+    store.apply({ ...patch, effect });
+    effect?.redo();
+    const first = patch.updateTrack?.find((item) => item.before.id === source.id)?.after;
+    if (first && active === source.instrument) {
+      setActive(first.instrument);
+      editorRef.current?.setActive(first.instrument);
+    }
+    return true;
+  };
+
   const rangeNotes = range
     ? notes.filter((n) => {
         const t = n.start - (doc?.beat_grid?.onset_delay ?? 0);
@@ -308,16 +526,217 @@ export function ProjectScreen({
       }).length
     : 0;
 
+  function importMusicXml(
+    parts: ImportedMusicXmlPart[],
+    settings: MusicXmlImportSettings,
+    embedded: NativeTrackFile | null,
+  ) {
+    const store = project.store.current;
+    if (!doc || !store || parts.length === 0) return;
+    const delay = doc.beat_grid?.onset_delay ?? 0;
+    const last = Math.max(
+      doc.duration ?? (doc.audio_file ? audio.duration : 0),
+      ...store.notes.map((note) => note.end - delay),
+    );
+    const adoptSourceTiming = !doc.audio_file && store.notes.length === 0 && !doc.beat_grid;
+    const endBeat = parts.reduce(
+      (end, part) => part.notes.reduce((latest, note) => Math.max(latest, note.end), end),
+      0,
+    );
+    const embeddedTracks = new Set(embedded?.tracks.map((track) => track.id) ?? []);
+    const useEmbeddedParts = !!embedded && parts.every((part) =>
+      part.track_id && embeddedTracks.has(part.track_id),
+    );
+    const embeddedSource = useEmbeddedParts ? embedded?.source : null;
+    const sourceTempoMap = embeddedSource?.tempo_map ?? settings.sourceTempoMap;
+    const sourceBeatsPerBar = embeddedSource?.meter ?? settings.sourceBeatsPerBar;
+    const destinationGrid = adoptSourceTiming
+      ? embeddedSource?.beat_grid ||
+        musicXmlBeatGrid(sourceTempoMap, sourceBeatsPerBar, endBeat)
+      : doc.beat_grid;
+    const destinationMeter = doc.meter ??
+      (adoptSourceTiming ? sourceBeatsPerBar : doc.beat_grid?.beats_per_bar ?? null);
+    let imported: {
+      tracks: ProjectTrack[];
+      notes: ProjectNote[];
+      customInstruments: NonNullable<ProjectDoc["customInstruments"]>;
+      soundfonts: NonNullable<ProjectDoc["soundfonts"]>;
+    };
+    if (embedded && useEmbeddedParts) {
+      const selectedIds = new Set(parts.map((part) => part.track_id!));
+      const sourceTracks = embedded.tracks.filter((track) => selectedIds.has(track.id));
+      const selectedCustomIds = new Set(
+        sourceTracks.flatMap((track) => track.customInstrumentId ? [track.customInstrumentId] : []),
+      );
+      const selectedCustom = embedded.customInstruments.filter((item) => selectedCustomIds.has(item.id));
+      const selectedSoundfontIds = new Set(
+        selectedCustom.flatMap((item) => item.soundfontId ? [item.soundfontId] : []),
+      );
+      const sourceFile: NativeTrackFile = {
+        ...embedded,
+        tracks: sourceTracks,
+        notes: embedded.notes.filter((note) => selectedIds.has(note.trackId ?? note.instrument)),
+        customInstruments: selectedCustom,
+        soundfonts: embedded.soundfonts.filter((item) => selectedSoundfontIds.has(item.id)),
+      };
+      const prepared = prepareTrackImport(sourceFile, {
+        placement: settings.placement,
+        alignment: settings.alignment,
+        measure: settings.measure,
+        cursorSeconds: settings.cursorSeconds,
+        transpose: settings.transpose,
+        destinationGrid,
+        destinationMeter,
+        destinationEndSeconds: Math.max(last, settings.destinationEndSeconds),
+        existingCustomInstruments: doc.customInstruments ?? [],
+        existingSoundfonts: doc.soundfonts ?? [],
+      }, store.tracks);
+      const sourcePart = new Map(parts.map((part) => [part.track_id!, part]));
+      const updatedTracks = prepared.tracks.map((track, index) => {
+        const source = sourceTracks[index];
+        const part = sourcePart.get(source.id);
+        const preference = part ? settings.partSettings[part.id] : undefined;
+        const changedProgram = part && !part.drums && preference && preference.program !== part.program;
+        const instrument = changedProgram
+          ? `program_${preference.program}#musicxml-${track.id.replaceAll("-", "").slice(0, 10)}`
+          : track.instrument;
+        return {
+          ...track,
+          name: preference?.name.trim() || track.name,
+          instrument,
+          ...(changedProgram ? { customInstrumentId: undefined } : {}),
+        };
+      });
+      const updatedById = new Map(updatedTracks.map((track) => [track.id, track]));
+      imported = {
+        ...prepared,
+        tracks: updatedTracks,
+        notes: prepared.notes.map((note) => ({
+          ...note,
+          instrument: updatedById.get(note.trackId ?? "")?.instrument ?? note.instrument,
+        })),
+      };
+    } else {
+      const prepared = prepareMusicXmlImport(parts, {
+        ...settings,
+        destinationGrid,
+        destinationMeter,
+        destinationEndSeconds: Math.max(last, settings.destinationEndSeconds),
+      });
+      imported = {
+        ...prepared,
+        customInstruments: [],
+        soundfonts: [],
+      };
+    }
+    if (!imported.notes.length) return;
+    const sourceMetadata = {
+      trackIds: imported.tracks.map((track) => track.id),
+      placement: settings.placement,
+      alignment: settings.alignment,
+      transpose: settings.transpose,
+      tempo_map: sourceTempoMap,
+      time_signatures: settings.sourceTimeSignatures,
+      key_signatures: settings.sourceKeySignatures,
+    };
+    if (useEmbeddedParts && embedded?.source.time_signatures) {
+      sourceMetadata.time_signatures = embedded.source.time_signatures;
+    }
+    if (useEmbeddedParts && embedded?.source.key_signatures) {
+      sourceMetadata.key_signatures = embedded.source.key_signatures;
+    }
+    const sourceTiming: Partial<ProjectDoc> | undefined = adoptSourceTiming
+      ? {
+          beat_grid: destinationGrid,
+          meter: destinationMeter,
+          key: doc.key ?? embeddedSource?.key ?? settings.sourceKey,
+          tempo_map: sourceTempoMap,
+          time_signatures: useEmbeddedParts
+            ? embedded?.source.time_signatures ?? settings.sourceTimeSignatures
+            : settings.sourceTimeSignatures,
+          key_signatures: useEmbeddedParts
+            ? embedded?.source.key_signatures ?? settings.sourceKeySignatures
+            : settings.sourceKeySignatures,
+        }
+      : undefined;
+    importNativeTracks(imported, sourceMetadata, sourceTiming);
+    setShowMusicXmlImport(false);
+  }
+
+  function importNativeTracks(data: {
+    tracks: ProjectTrack[];
+    notes: ProjectNote[];
+    customInstruments: NonNullable<typeof doc>["customInstruments"];
+    soundfonts: NonNullable<typeof doc>["soundfonts"];
+  }, sourceMetadata?: NonNullable<ProjectDoc["musicxml_imports"]>[number], sourceTiming?: Partial<ProjectDoc>) {
+    const store = project.store.current;
+    if (!doc || !store || !data.notes.length) return;
+    const previousCustom = doc.customInstruments ?? [];
+    const previousSoundfonts = doc.soundfonts ?? [];
+    const previousImports = doc.musicxml_imports ?? [];
+    const previousTiming: Partial<ProjectDoc> = {
+      beat_grid: doc.beat_grid,
+      meter: doc.meter,
+      key: doc.key,
+      tempo_map: doc.tempo_map,
+      time_signatures: doc.time_signatures,
+      key_signatures: doc.key_signatures,
+      duration: doc.duration,
+    };
+    const nextDuration = doc.audio_file
+      ? doc.duration
+      : Math.max(
+          doc.duration ?? 0,
+          ...data.notes.map((note) => note.end - (doc.beat_grid?.onset_delay ?? 0)),
+        );
+    const addedCustom = (data.customInstruments ?? []).filter(
+      (item) => !previousCustom.some((existing) => existing.id === item.id),
+    );
+    const addedSoundfonts = (data.soundfonts ?? []).filter(
+      (item) => !previousSoundfonts.some((existing) => existing.id === item.id),
+    );
+    const nextCustom = [...previousCustom, ...addedCustom];
+    const nextSoundfonts = [...previousSoundfonts, ...addedSoundfonts];
+    const nextImports = sourceMetadata ? [...previousImports, sourceMetadata] : previousImports;
+    const mergeMetadata = () => project.updateDoc({
+      customInstruments: nextCustom,
+      soundfonts: nextSoundfonts,
+      musicxml_imports: nextImports,
+      duration: nextDuration,
+      ...sourceTiming,
+    });
+    const restoreMetadata = () => project.updateDoc({
+      customInstruments: previousCustom,
+      soundfonts: previousSoundfonts,
+      musicxml_imports: previousImports,
+      ...previousTiming,
+    });
+    mergeMetadata();
+    store.apply({
+      add: data.notes,
+      addTrack: data.tracks,
+      effect: {
+        redo: mergeMetadata,
+        undo: restoreMetadata,
+      },
+    });
+    setShowTrackTransfer(false);
+    setShowMusicXmlImport(false);
+  }
+
   return (
     <div className="flex h-full flex-col bg-ink">
       <TopBar
         title={doc?.name ?? "Loading"}
         model={doc?.model ?? null}
         saveState={phase === "ready" ? saveState : null}
+        onImportTracks={phase === "ready" && !working ? () => setShowTrackTransfer(true) : null}
+        onImport={phase === "ready" && !working ? () => setShowMusicXmlImport(true) : null}
+        onRename={doc && !working ? project.renameProject : null}
         onExport={
           phase === "ready" && !working ? () => setShowExport(true) : null
         }
-        onRetranscribe={phase === "ready" && !working ? setRedo : null}
+        onRetranscribe={phase === "ready" && !working && doc?.audio_file ? setRedo : null}
         hasRange={hasRange}
       />
       <Transport
@@ -326,6 +745,7 @@ export function ProjectScreen({
         detectedMeter={doc?.beat_grid?.beats_per_bar ?? null}
         chosenMeter={doc?.meter ?? null}
         onChooseMeter={project.chooseMeter}
+        onChooseTempo={project.chooseTempo}
         analysis={analysis}
         chosenKey={doc?.key ?? null}
         onChooseKey={project.chooseKey}
@@ -362,12 +782,12 @@ export function ProjectScreen({
         </p>
       )}
 
-      {(error || notice) && (
+      {(error || notice || playbackWarning || validationWarning) && (
         <p
           role={error ? "alert" : "status"}
           className={`shrink-0 border-b border-line px-3 py-1.5 text-[13px] ${error ? "text-danger" : "text-muted"}`}
         >
-          {error ?? notice}
+          {error ?? notice ?? validationWarning ?? playbackWarning}
         </p>
       )}
 
@@ -416,6 +836,9 @@ export function ProjectScreen({
                   }}
                   onSplit={startSplit}
                   onFinishSplit={finishSplit}
+                  onTransposeSong={() => setShowTranspose(true)}
+                  onInstrumentRanges={() => setShowRanges(true)}
+                  onAssistedCleanup={() => setShowCleanup(true)}
                 />
               )}
             </RollToolbar>
@@ -426,6 +849,25 @@ export function ProjectScreen({
                 audio={audio}
                 display={display}
                 setUserScrolled={setUserScrolled}
+                onSelectOutOfRange={() =>
+                  editorRef.current?.selectOutOfRange(active ? trackIds[active] ?? active : undefined)
+                }
+                onSelectExcessivePolyphony={() => {
+                  if (active) selectExcessiveNotes(trackIds[active] ?? active);
+                }}
+                onSelectUnplayable={() => {
+                  if (active) void selectUnplayableNotes(trackIds[active] ?? active);
+                }}
+                onFoldOutOfRange={() => {
+                  editorRef.current?.selectOutOfRange(active ? trackIds[active] ?? active : undefined);
+                  setShowRanges(true);
+                }}
+                canValidateStrings={Boolean(
+                  active &&
+                  doc?.tracks?.some((track) =>
+                    track.instrument === active && stringTuningForTrack(track, doc),
+                  ),
+                )}
                 onRange={(chosen) => {
                   setRange(chosen);
                   if (!chosen) {
@@ -459,14 +901,33 @@ export function ProjectScreen({
               tracks={tabTracks}
               muted={[...muted, ...names.filter((name) => solo.size > 0 && !solo.has(name))]}
               onFretboard={project.chooseFretboard}
+              onMeasureSelect={(selected) => {
+                const measure = {
+                  start: Math.max(0, selected.start),
+                  end: Math.min(audio.duration || selected.end, selected.end),
+                };
+                if (measure.end <= measure.start) return;
+                setLoopOn(false);
+                audio.setLoop(null);
+                setRange(measure);
+                rollRef.current?.setRange(measure);
+                audio.seek(measure.start);
+                chooseView("roll");
+              }}
             />
           )}
         </div>
         <InstrumentPanel
           notes={notes}
           names={names}
+          tracks={doc?.tracks ?? []}
+          labels={trackLabels}
+          customInstruments={doc?.customInstruments ?? []}
+          customTracks={customTracks}
+          trackIds={trackIds}
           muted={muted}
           solo={solo}
+          volumes={volumes}
           active={editing ? active : null}
           onActivate={(name) => {
             if (!editing || editorRef.current?.splitting) return;
@@ -475,8 +936,20 @@ export function ProjectScreen({
           }}
           onMute={(name) => setMuted((m) => toggled(m, name))}
           onSolo={(name) => setSolo((s) => toggled(s, name))}
+          onVolume={(name, volume) => {
+            const next = { ...volumes, [name]: Math.max(0, Math.min(127, Math.round(volume))) };
+            setVolumes(next);
+            project.setTrackVolume(name, next[name]);
+            audio.setInstrumentVolume(name, next[name]);
+          }}
           onHover={(name) => rollRef.current?.setHighlightedInstrument(name)}
           onChangeInstrument={phase === "ready" && !working && !editorRef.current?.splitting ? changeTrack : null}
+          onAddCustomInstrument={() => setShowCustomInstrument(true)}
+          onSelectOutOfRange={(trackId) => editorRef.current?.selectOutOfRange(trackId)}
+          onSelectExcessivePolyphony={selectExcessiveNotes}
+          onSelectUnplayable={(trackId) => void selectUnplayableNotes(trackId)}
+          onAnalyzeTrack={(trackId) => setAnalysisTrackId(trackId)}
+          onMaxPolyphonyChange={setTrackPolyphony}
         />
       </div>
 
@@ -490,11 +963,24 @@ export function ProjectScreen({
         />
       )}
 
+      {showCustomInstrument && doc && (
+        <CustomInstrumentDialog
+          doc={doc}
+          onAdd={(instrument, soundfont) => {
+            project.addCustomInstrument(instrument, soundfont);
+            setShowCustomInstrument(false);
+          }}
+          onClose={() => setShowCustomInstrument(false)}
+        />
+      )}
+
       {showExport && doc && (
         <ExportPanel
           doc={doc}
           notes={project.store.current?.notes ?? notes}
           names={names}
+          selectedNoteIds={editorRef.current?.selectedNoteIds ?? new Set<string>()}
+          trackVolumes={volumes}
           chosenKey={keyInUse}
           hasChords={(analysis?.chords.length ?? 0) > 0}
           meter={doc.meter ?? doc.beat_grid?.beats_per_bar ?? 4}
@@ -504,6 +990,104 @@ export function ProjectScreen({
             )
           }
           onClose={() => setShowExport(false)}
+        />
+      )}
+      {showMusicXmlImport && (
+        <MusicXmlImportDialog
+          currentMeter={doc?.meter ?? doc?.beat_grid?.beats_per_bar ?? null}
+          currentKey={doc?.key ?? null}
+          cursorSeconds={audio.seconds}
+          destinationEndSeconds={Math.max(
+            doc?.duration ?? (doc?.audio_file ? audio.duration : 0),
+            ...notes.map((note) => note.end - (doc?.beat_grid?.onset_delay ?? 0)),
+          )}
+          destinationGrid={doc?.beat_grid ?? null}
+          onClose={() => setShowMusicXmlImport(false)}
+          onImport={importMusicXml}
+        />
+      )}
+      {showTrackTransfer && doc && (
+        <TrackTransferDialog
+          projectId={id}
+          doc={doc}
+          selectedNoteIds={editorRef.current?.selectedNoteIds ?? new Set<string>()}
+          cursorSeconds={audio.seconds}
+          destinationEndSeconds={Math.max(
+            doc.duration ?? (doc.audio_file ? audio.duration : 0),
+            ...notes.map((note) => note.end - (doc.beat_grid?.onset_delay ?? 0)),
+          )}
+          onClose={() => setShowTrackTransfer(false)}
+          onImport={importNativeTracks}
+        />
+      )}
+
+      {showTranspose && doc && (
+        <SongTransposeDialog
+          notes={project.store.current?.notes ?? notes}
+          tracks={doc.tracks ?? []}
+          currentKey={keyInUse}
+          onApply={(semitones) => {
+            const result = project.transposeSong(semitones);
+            return Boolean(result?.changed && result.invalidPitches.length === 0);
+          }}
+          onClose={() => setShowTranspose(false)}
+        />
+      )}
+
+      {showRanges && doc && (
+        <InstrumentRangeDialog
+          notes={project.store.current?.notes ?? notes}
+          tracks={doc.tracks ?? []}
+          onRangeChange={project.setTrackRange}
+          onSelectOutOfRange={(trackId) => editorRef.current?.selectOutOfRange(trackId)}
+          onApplyCorrections={project.applyRangeCorrections}
+          onClose={() => setShowRanges(false)}
+        />
+      )}
+
+      {analysisTrackId && doc && (() => {
+        const sourceTrack = doc.tracks?.find((track) => track.id === analysisTrackId);
+        if (!sourceTrack) return null;
+        return (
+          <InstrumentAnalysisDialog
+            doc={doc}
+            notes={project.store.current?.notes ?? notes}
+            tracks={project.store.current?.tracks ?? doc.tracks ?? []}
+            sourceTrack={sourceTrack}
+            onSelectNotes={(ids) => editorRef.current?.selectNotes(ids)}
+            onMaxPolyphonyChange={setTrackPolyphony}
+            onApplyCorrections={project.applyRangeCorrections}
+            onSeparate={(result, destination, name, preserveBackup) =>
+              applySeparation(analysisTrackId, result, destination, name, preserveBackup)
+            }
+            onAudition={(instrument, phrase) => {
+              [...phrase]
+                .sort((a, b) => a.start - b.start || a.pitch - b.pitch)
+                .slice(0, 12)
+                .forEach((note, index) => {
+                  window.setTimeout(() => audio.audition(instrument, note.pitch), index * 300);
+                });
+            }}
+            onClose={() => setAnalysisTrackId(null)}
+          />
+        );
+      })()}
+
+      {showCleanup && doc && (
+        <CleanupDialog
+          notes={project.store.current?.notes ?? notes}
+          tracks={doc.tracks ?? []}
+          selectedIds={editorRef.current?.selectedNoteIds ?? new Set()}
+          grid={gridWithMeter(doc)}
+          onApply={(patch) => {
+            const store = project.store.current;
+            if (!store || (!patch.update?.length && !patch.remove?.length)) return false;
+            store.apply(patch);
+            return true;
+          }}
+          onSelectNotes={(ids) => editorRef.current?.selectNotes(ids)}
+          onSelectOutOfRange={() => editorRef.current?.selectOutOfRange()}
+          onClose={() => setShowCleanup(false)}
         />
       )}
 

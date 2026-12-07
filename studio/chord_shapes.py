@@ -76,7 +76,14 @@ def _cost(frets: tuple[int | None, ...]) -> float:
 
 
 @lru_cache(maxsize=4096)
-def chord_shape(root: int, quality: str, bass: int | None, tuning: str, capo: int = 0) -> Shape | None:
+def chord_shape(
+    root: int,
+    quality: str,
+    bass: int | None,
+    tuning: str,
+    capo: int = 0,
+    fret_count: int = 15,
+) -> Shape | None:
     """The cheapest playable shape, or None when there is none."""
     strings = TUNINGS[tuning]
     tones = {(root + i) % 12 for i in INTERVALS[quality]}
@@ -86,11 +93,12 @@ def chord_shape(root: int, quality: str, bass: int | None, tuning: str, capo: in
     lowest_wanted = root if bass is None else bass
 
     best: tuple[float, tuple[int | None, ...]] | None = None
-    for base in range(1, HIGHEST_BASE + 1):
+    highest_base = max(HIGHEST_BASE, fret_count - WINDOW + 1)
+    for base in range(1, highest_base + 1):
         options = []
         for open_pitch in strings:
             here = [None] if not ukulele else []
-            for fret in [0, *range(base, base + WINDOW)]:
+            for fret in [0, *range(base, min(base + WINDOW, fret_count + 1))]:
                 if (open_pitch + capo + fret) % 12 in tones:
                     here.append(fret)
             options.append(here)
@@ -119,7 +127,7 @@ def chord_shape(root: int, quality: str, bass: int | None, tuning: str, capo: in
                 best = (cost, frets)
     if best is None:
         # A slash chord with no shape on its bass still gets its chord's shape.
-        return chord_shape(root, quality, None, tuning, capo) if bass is not None else None
+        return chord_shape(root, quality, None, tuning, capo, fret_count) if bass is not None else None
     frets = best[1]
     fretted = [f for f in frets if f]
     top = max(fretted, default=0)
@@ -127,7 +135,7 @@ def chord_shape(root: int, quality: str, bass: int | None, tuning: str, capo: in
     return Shape(frets, first)
 
 
-def shape_for_chord(chord: dict, tuning: str, capo: int) -> Shape | None:
+def shape_for_chord(chord: dict, tuning: str, capo: int, fret_count: int = 15) -> Shape | None:
     """`chord_shape` for one of `analysis.detect_chords`'s chords."""
     bass = pitch_class(chord["bass"]) if chord.get("bass") else None
-    return chord_shape(pitch_class(chord["root"]), chord["quality"], bass, tuning, capo)
+    return chord_shape(pitch_class(chord["root"]), chord["quality"], bass, tuning, capo, fret_count)

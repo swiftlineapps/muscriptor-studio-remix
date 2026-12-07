@@ -81,10 +81,13 @@ export function splitGuess(
 }
 
 /** Give the `marked` notes to the track `to`, as one undo step. */
-export function splitPatch(notes: ProjectNote[], marked: ReadonlySet<string>, to: string): Patch {
+export function splitPatch(notes: ProjectNote[], marked: ReadonlySet<string>, to: string, trackId?: string): Patch {
   return {
     update: notes
       .filter((n) => marked.has(n.id))
-      .map((before) => ({ before, after: { ...before, instrument: to } })),
+      .map((before) => ({
+        before,
+        after: { ...before, instrument: to, ...(trackId ? { trackId } : {}) },
+      })),
   };
 }

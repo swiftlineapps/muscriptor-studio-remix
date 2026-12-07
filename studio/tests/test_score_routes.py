@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import mido
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from muscriptor.utils.sheets import MuseScoreNotFoundError
 from studio.app import create_studio_app
 from studio.models import SwitchableModel, make_exporter
+from studio.musicxml_import import parse_musicxml
 from studio.tests.test_app import wav_bytes
 
 GRID = {"bpm": 120, "beats_per_bar": 4, "first_downbeat": 0, "onset_delay": 0.0, "steady": True}
@@ -36,6 +38,130 @@ def body(**extra):
 
 
 class TestMusicXml:
+    def test_import_musicxml_returns_all_parts(self, client):
+        source = b"""<score-partwise><part-list><score-part id="P1"><part-name>Flute</part-name>
+          <midi-instrument id="I1"><midi-program>74</midi-program></midi-instrument>
+          </score-part></part-list><part id="P1"><measure><attributes><divisions>1</divisions>
+          <time><beats>3</beats><beat-type>4</beat-type></time>
+          <key><fifths>-3</fifths><mode>minor</mode></key></attributes>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration>
+          </note></measure></part></score-partwise>"""
+        response = client.post(
+            "/studio/api/import/musicxml",
+            files={"file": ("score.musicxml", source, "application/xml")},
+        )
+        assert response.status_code == 200
+        assert response.json()["parts"][0]["name"] == "Flute"
+        assert response.json()["parts"][0]["notes"] == [{"pitch": 60, "start": 0, "end": 2}]
+        assert response.json()["time_signature"] == {"beats": 3, "beat_type": 4}
+        assert response.json()["key"] == {"tonic": 0, "mode": "minor"}
+
+    def test_creates_score_only_project_from_musicxml_with_tempo_and_meter(self, client):
+        source = b"""<score-partwise><part-list><score-part id="P1"><part-name>Flute</part-name>
+          <midi-instrument id="I1"><midi-program>74</midi-program></midi-instrument>
+          </score-part></part-list><part id="P1"><measure><attributes><divisions>1</divisions>
+          <time><beats>3</beats><beat-type>4</beat-type></time></attributes>
+          <direction><sound tempo="120"/></direction>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration></note>
+          <direction><offset>-1</offset><sound tempo="60"/></direction>
+          <note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration></note>
+          </measure></part></score-partwise>"""
+        response = client.post(
+            "/studio/api/projects/from-musicxml",
+            data={"name": "Imported"},
+            files={"file": ("score.musicxml", source, "application/xml")},
+        )
+        assert response.status_code == 200
+        project = response.json()
+        assert project["name"] == "Imported"
+        assert project["audio_file"] is None
+        assert project["tracks"][0]["name"] == "Flute"
+        assert project["notes"][0]["start"] == 0
+        assert project["notes"][0]["end"] == 1.5
+        assert project["notes"][1]["start"] == 1.5
+        assert project["notes"][1]["end"] == 3.5
+        assert project["tempo_map"] == [{"beat": 0, "bpm": 120}, {"beat": 1, "bpm": 60}]
+        assert project["time_signatures"] == [{"beat": 0, "beats": 3, "beat_type": 4}]
+
+    def test_string_playability_uses_real_tuning_and_strict_interval_overlap(self, client):
+        body = {
+            "tracks": [{
+                "id": "uke",
+                "tuning": "ukulele",
+                "capo": 0,
+                "fret_count": 15,
+            }],
+            "notes": [
+                {"id": "first", "track_id": "uke", "pitch": 60, "start": 0, "end": 1},
+                {"id": "second", "track_id": "uke", "pitch": 60, "start": 1, "end": 2},
+            ],
+        }
+        touching = client.post("/studio/api/analysis/string-playability", json=body)
+        assert touching.status_code == 200
+        assert touching.json() == {"unplayable_note_ids": [], "groups": []}
+
+        body["notes"][1]["start"] = 0.5
+        overlapping = client.post("/studio/api/analysis/string-playability", json=body)
+        assert overlapping.status_code == 200
+        assert overlapping.json() == {
+            "unplayable_note_ids": ["first", "second"],
+            "groups": [["first", "second"]],
+        }
+        invalid = client.post(
+            "/studio/api/analysis/string-playability",
+            json={
+                "tracks": body["tracks"],
+                "notes": [{
+                    "id": "zero",
+                    "track_id": "uke",
+                    "pitch": 60,
+                    "start": 1,
+                    "end": 1,
+                }],
+            },
+        )
+        assert invalid.status_code == 422
+
+    def test_string_playability_detects_unplayable_five_note_ukulele_chord(self, client):
+        response = client.post("/studio/api/analysis/string-playability", json={
+            "tracks": [{"id": "uke", "tuning": "ukulele_low_g", "capo": 0, "fret_count": 15}],
+            "notes": [
+                {"id": f"n{i}", "track_id": "uke", "pitch": pitch, "start": 0, "end": 1}
+                for i, pitch in enumerate([55, 60, 64, 67, 72])
+            ],
+        })
+        assert response.status_code == 200
+        assert response.json()["unplayable_note_ids"] == ["n0", "n1", "n2", "n3", "n4"]
+
+    def test_string_separation_returns_physically_playable_destination_groups(self, client):
+        response = client.post("/studio/api/analysis/separate-strings", json={
+            "tuning": "ukulele_low_g",
+            "capo": 0,
+            "fret_count": 15,
+            "max_polyphony": 4,
+            "notes": [
+                {"id": f"n{i}", "track_id": "source", "pitch": pitch, "start": 0, "end": 1}
+                for i, pitch in enumerate([55, 60, 64, 67, 72])
+            ],
+        })
+        assert response.status_code == 200
+        result = response.json()
+        assert len(result["groups"]) == 2
+        assert sorted(note for group in result["groups"] for note in group) == [f"n{i}" for i in range(5)]
+        assert result["unplayable_note_ids"] == []
+
+    def test_musicxml_import_rejects_bad_suffix_and_invalid_xml(self, client):
+        wrong_type = client.post(
+            "/studio/api/import/musicxml",
+            files={"file": ("score.txt", b"<score-partwise/>", "application/xml")},
+        )
+        malformed = client.post(
+            "/studio/api/import/musicxml",
+            files={"file": ("score.xml", b"<score-partwise>", "application/xml")},
+        )
+        assert wrong_type.status_code == 400
+        assert malformed.status_code == 400
+
     def test_returns_the_file_and_passes_the_choices_on(self, client, monkeypatch):
         seen = {}
 
@@ -54,6 +180,162 @@ class TestMusicXml:
         assert seen["quantized"] is True
         assert seen["key"].label == "E♭ major"
         assert seen["chords"] is False
+
+    def test_custom_track_name_fallback_and_ukulele_tab_reach_musicxml(self, client, monkeypatch):
+        seen = {}
+
+        def fake(midi, out, quantized, key, chords, fretboard=None):
+            seen.update(midi=midi, fretboard=fretboard)
+            Path(out).write_text(
+                "<score-partwise><part-list><score-part id='P1'>"
+                "<part-name>Classical Guitar, acoustic guitar custom-uke</part-name>"
+                "<score-instrument id='P1-I1'><instrument-name>Classical guitar</instrument-name>"
+                "</score-instrument></score-part></part-list><part id='P1' /></score-partwise>"
+            )
+
+        monkeypatch.setattr("studio.app.write_musicxml", fake)
+        instrument = "acoustic_guitar#custom-uke"
+        response = client.post(
+            "/studio/api/score/musicxml",
+            json={
+                "notes": [{
+                    **NOTES[0],
+                    "instrument": instrument,
+                    "track_name": "Concert Ukulele",
+                    "midi_program": 24,
+                }],
+                "track_names": {instrument: "Concert Ukulele"},
+                "fretboard": {"tuning": "ukulele", "tab": instrument, "fret_count": 24},
+            },
+        )
+
+        assert response.status_code == 200
+        assert ET.fromstring(response.content).findtext("part-list/score-part/part-name") == "Concert Ukulele"
+        assert seen["fretboard"].tab_name == "Concert Ukulele"
+        midi = mido.MidiFile(file=io.BytesIO(seen["midi"]))
+        assert next(
+            message.program
+            for track in midi.tracks
+            for message in track
+            if message.type == "program_change"
+        ) == 24
+
+    def test_musicxml_export_embeds_versioned_native_track_metadata(self, client, monkeypatch):
+        source = """<score-partwise><part-list><score-part id="P1"><part-name>Acoustic piano</part-name>
+          <midi-instrument id="I1"><midi-channel>1</midi-channel><midi-program>1</midi-program></midi-instrument>
+          </score-part></part-list><part id="P1"><measure><attributes><divisions>1</divisions></attributes>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration></note>
+          </measure></part></score-partwise>"""
+
+        def fake(midi, out, quantized, key, chords, fretboard=None):
+            Path(out).write_text(source)
+
+        monkeypatch.setattr("studio.app.write_musicxml", fake)
+        metadata = {
+            "format": "muscriptor-track",
+            "version": 1,
+            "source": {"tempo_bpm": 120, "beat_grid": GRID, "meter": 4, "key": None},
+            "tracks": [{"id": "track-stable", "name": "Piano Main", "instrument": "acoustic_piano", "volume": 82}],
+            "notes": [{
+                "id": "note-stable", "trackId": "track-stable", "instrument": "acoustic_piano",
+                "pitch": 60, "start": 0.125, "end": 0.625, "velocity": 63,
+            }],
+            "customInstruments": [],
+            "soundfonts": [],
+        }
+        response = client.post(
+            "/studio/api/score/musicxml",
+            json={
+                **body(),
+                "notes": [{
+                    **NOTES[0], "instrument": "acoustic_piano", "track_name": "Piano Main",
+                    "track_id": "track-stable",
+                }],
+                "muscriptor_metadata": metadata,
+            },
+        )
+        assert response.status_code == 200
+        imported = parse_musicxml(response.content)
+        assert imported["parts"][0]["track_id"] == "track-stable"
+        assert imported["muscriptor_metadata"]["notes"][0]["velocity"] == 63
+        project = client.post(
+            "/studio/api/projects/from-musicxml",
+            data={"name": "Round trip"},
+            files={"file": ("score.musicxml", response.content, "application/xml")},
+        )
+        assert project.status_code == 200
+        assert project.json()["notes"] == metadata["notes"]
+        assert project.json()["tracks"] == metadata["tracks"]
+        midi = client.post(
+            "/studio/api/export",
+            json={"notes": project.json()["notes"], "beat_grid": project.json()["beat_grid"]},
+        )
+        assert midi.status_code == 200
+        assert midi.content[:4] == b"MThd"
+
+    def test_note_velocity_and_track_volume_reach_the_musicxml_midi(self, client, monkeypatch):
+        seen = {}
+
+        def fake(midi, out, quantized, key, chords, fretboard=None):
+            seen["midi"] = midi
+            Path(out).write_text("<score/>")
+
+        monkeypatch.setattr("studio.app.write_musicxml", fake)
+        notes = [
+            {
+                "instrument": "violin",
+                "pitch": 64,
+                "start": 0,
+                "end": 1,
+                "velocity": 37,
+                "volume": 49,
+            }
+        ]
+        response = client.post(
+            "/studio/api/score/musicxml",
+            json={"notes": notes, "beat_grid": GRID},
+        )
+
+        assert response.status_code == 200
+        midi = mido.MidiFile(file=io.BytesIO(seen["midi"]))
+        messages = [message for track in midi.tracks for message in track]
+        assert any(message.type == "note_on" and message.velocity == 37 for message in messages)
+        assert any(
+            message.type == "control_change" and message.control == 7 and message.value == 49
+            for message in messages
+        )
+
+    def test_sustained_note_crosses_measure_boundaries_as_one_midi_note(self, client, monkeypatch):
+        seen = {}
+
+        def fake(midi, out, quantized, key, chords, fretboard=None):
+            seen["midi"] = midi
+            Path(out).write_text("<score/>")
+
+        monkeypatch.setattr("studio.app.write_musicxml", fake)
+        notes = [{"instrument": "cello", "pitch": 48, "start": 0, "end": 5}]
+        response = client.post(
+            "/studio/api/score/musicxml",
+            json={"notes": notes, "beat_grid": GRID},
+        )
+
+        assert response.status_code == 200
+        midi = mido.MidiFile(file=io.BytesIO(seen["midi"]))
+        track = next(
+            track
+            for track in midi.tracks
+            if any(message.type == "note_on" and message.velocity > 0 for message in track)
+        )
+        tick = 0
+        on = off = None
+        for message in track:
+            tick += message.time
+            if message.type == "note_on" and message.note == 48 and message.velocity > 0:
+                on = tick
+            elif message.type == "note_off" and message.note == 48:
+                off = tick
+        assert on is not None and off is not None
+        assert off - on > midi.ticks_per_beat * 4
 
     def test_without_a_grid_nothing_is_quantized(self, client, monkeypatch):
         seen = {}

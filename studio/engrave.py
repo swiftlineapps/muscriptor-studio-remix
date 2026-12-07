@@ -308,13 +308,23 @@ def prepare_musicxml(
     chords = score_chords(notes, beats_per_bar, resolved) if with_chords else []
     shapes = None
     if fretboard is not None and fretboard.diagrams:
-        shapes = [shape_for_chord(c, fretboard.tuning, fretboard.capo) for c in chords]
+        shapes = [
+            shape_for_chord(c, fretboard.tuning, fretboard.capo, fretboard.fret_count)
+            for c in chords
+        ]
     placed: list[int] = []
     written = add_chords(root, chords, shapes, placed) if chords else 0
     diagrams = [shapes[i].as_json() if shapes[i] else None for i in placed] if shapes else None
     tab = None
     if fretboard is not None and fretboard.tab:
-        tab = add_tab_staff(root, fretboard.tab, fretboard.tuning, fretboard.capo)
+        tab = add_tab_staff(
+            root,
+            fretboard.tab,
+            fretboard.tuning,
+            fretboard.capo,
+            fretboard.fret_count,
+            fretboard.tab_name,
+        )
     tree.write(path, encoding="utf-8", xml_declaration=True)
     return {
         "key": resolved.label if resolved else None,
@@ -325,7 +335,12 @@ def prepare_musicxml(
     }
 
 
-def tabbed_copy(musicxml: Path, out: Path, fretboard: Fretboard | None) -> int | None:
+def tabbed_copy(
+    musicxml: Path,
+    out: Path,
+    fretboard: Fretboard | None,
+    report: dict[str, int] | None = None,
+) -> int | None:
     """Write `musicxml` with the chosen track's tab staff to `out`.
 
     Returns the index of the part that got it, or None, writing nothing, when
@@ -335,9 +350,22 @@ def tabbed_copy(musicxml: Path, out: Path, fretboard: Fretboard | None) -> int |
         return None
     tree = ET.parse(musicxml)
     root = tree.getroot()
-    if add_tab_staff(root, fretboard.tab, fretboard.tuning, fretboard.capo) is None:
+    part = find_part(root, fretboard.tab, fretboard.tab_name)
+    if part is None:
         return None
-    index = root.findall("part").index(find_part(root, fretboard.tab))
+    tab_report = add_tab_staff(
+        root,
+        fretboard.tab,
+        fretboard.tuning,
+        fretboard.capo,
+        fretboard.fret_count,
+        fretboard.tab_name,
+    )
+    if tab_report is None:
+        return None
+    if report is not None:
+        report.update(tab_report)
+    index = root.findall("part").index(part)
     tree.write(out, encoding="utf-8", xml_declaration=True)
     return index
 
@@ -436,7 +464,17 @@ def write_score(
         diagrams_only = fretboard.model_copy(update={"tab": None}) if fretboard else None
         musicxml, _ = _score_files(binary, midi_path, work, quantized, key, with_chords, diagrams_only)
         tabbed = work / "tabbed.musicxml"
-        tab_part = tabbed_copy(musicxml, tabbed, fretboard)
+        tab_report: dict[str, int] = {}
+        tab_part = tabbed_copy(musicxml, tabbed, fretboard, tab_report)
+        if tab_report.get("dropped", 0):
+            warning = out_dir / "tablature-warning.txt"
+            warning.write_text(
+                f"{tab_report['dropped']} note(s) could not be represented in "
+                f"{fretboard.tuning.replace('_', ' ')} tablature. They remain "
+                "in the standard notation staff.",
+                encoding="utf-8",
+            )
+            written.append(warning)
         shown = tabbed if tab_part is not None else musicxml
         kept = out_dir / "score.musicxml"
         shutil.copyfile(shown, kept)

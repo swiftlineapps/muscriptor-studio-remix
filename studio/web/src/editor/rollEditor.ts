@@ -1,4 +1,6 @@
 import type { ProjectNote } from "../api";
+import type { ProjectTrack } from "../api";
+import { displayName } from "../instruments";
 import type { AudioEngine } from "../audio";
 import type { BeatGrid, PianoRoll, RollOverride } from "../pianoroll";
 import { PITCH_MAX, PITCH_MIN } from "../pianoroll";
@@ -17,6 +19,11 @@ import { canChangeInstrument } from "./changeInstrument";
 import type { NoteStore, Patch } from "./noteStore";
 import { splitPatch } from "./splitTrack";
 import { gridStep, snapTime } from "./snap";
+import { copyNotesToTrack, extractedTrack, extractNotesToTrack, moveNotesToTrack } from "./trackOperations";
+import { trackIdOf } from "./tracks";
+import { mergeNotePatch, setVelocityPatch, splitNotePatch } from "./noteOperations";
+import { notesOutOfRange } from "./instrumentRanges";
+import { defaultInstrumentRange } from "./instrumentRanges";
 
 /** Mouse travel before a press counts as a drag. */
 const DRAG_PX = 3;
@@ -38,7 +45,7 @@ type Drag =
   | { kind: "box"; x: number; y: number; base: Set<string>; started: boolean; unmark: boolean };
 
 /** Notes of the active track being marked to move to the new track `to`. */
-type Split = { to: string; marked: Set<string>; color: string };
+type Split = { to: string; track: ProjectTrack; marked: Set<string>; color: string };
 
 const LIMITS = { low: PITCH_MIN, high: PITCH_MAX };
 
@@ -104,6 +111,18 @@ export class RollEditor {
     return this.selected.size > 0;
   }
 
+  get selectedNoteIds(): ReadonlySet<string> {
+    return this.selected;
+  }
+
+  get selection(): ProjectNote[] {
+    return this.selectedNotes();
+  }
+
+  get availableTracks() {
+    return this.store.tracks;
+  }
+
   setEnabled(on: boolean) {
     if (!on) this.cancelSplit();
     this.enabled = on;
@@ -149,7 +168,22 @@ export class RollEditor {
   startSplit(to: string, marked: Set<string>, color: string) {
     if (!this.canSplit) return;
     this.selected = new Set();
-    this.split = { to, marked: new Set(marked), color };
+    const source = this.store.tracks.find((track) => track.instrument === this.active);
+    const range = defaultInstrumentRange(to);
+    this.split = {
+      to,
+      track: {
+        id: crypto.randomUUID(),
+        name: source?.customInstrumentId ? `${source.name} 2` : displayName(to),
+        instrument: to,
+        volume: source?.volume ?? 127,
+        ...(source?.customInstrumentId ? { customInstrumentId: source.customInstrumentId } : {}),
+        rangeLow: source?.customInstrumentId ? source.rangeLow ?? null : range?.low ?? null,
+        rangeHigh: source?.customInstrumentId ? source.rangeHigh ?? null : range?.high ?? null,
+      },
+      marked: new Set(marked),
+      color,
+    };
     this.showMarks();
     this.pushState();
   }
@@ -174,7 +208,11 @@ export class RollEditor {
   finishSplit(effect?: Patch["effect"]): boolean {
     const split = this.split;
     if (!split || !this.canFinishSplit) return false;
-    this.store.apply({ ...splitPatch(this.store.notes, split.marked, split.to), effect });
+    this.store.apply({
+      ...splitPatch(this.store.notes, split.marked, split.to, split.track.id),
+      addTrack: [split.track],
+      effect,
+    });
     this.endSplit();
     return true;
   }
@@ -202,6 +240,169 @@ export class RollEditor {
 
   private view(): RollView {
     return this.roll.view();
+  }
+
+  /** Select the hit note for a context menu without discarding a group selection. */
+  contextMenuAt(x: number, y: number): ProjectNote | null {
+    const hit = hitTest(x, y, this.index, this.view(), this.active);
+    if (!hit) return null;
+    if (!this.selected.has(hit.noteId)) this.selected = new Set([hit.noteId]);
+    this.pushState();
+    return this.store.get(hit.noteId) ?? null;
+  }
+
+  selectTrack() {
+    if (!this.active) return;
+    this.selected = new Set(this.store.notes.filter((n) => n.instrument === this.active).map((n) => n.id));
+    this.pushState();
+  }
+
+  selectOutOfRange(trackId?: string) {
+    this.selected = new Set(
+      notesOutOfRange(this.store.notes, this.store.tracks, trackId).map((note) => note.id),
+    );
+    this.pushState();
+  }
+
+  selectNotes(noteIds: Iterable<string>) {
+    this.selected = new Set([...noteIds].filter((id) => this.store.get(id)));
+    this.pushState();
+  }
+
+  selectPitch(pitch: number, relation: "same" | "above" | "below") {
+    if (!this.active) return;
+    this.selected = new Set(
+      this.store.notes
+        .filter((n) => n.instrument === this.active)
+        .filter((n) =>
+          relation === "same" ? n.pitch === pitch : relation === "above" ? n.pitch > pitch : n.pitch < pitch,
+        )
+        .map((n) => n.id),
+    );
+    this.pushState();
+  }
+
+  canTransposeBy(semitones: number): boolean {
+    const notes = this.selectedNotes();
+    return (
+      Number.isInteger(semitones) &&
+      notes.length > 0 &&
+      notes.every((n) => n.instrument !== "drums" && n.pitch + semitones >= 0 && n.pitch + semitones <= 127)
+    );
+  }
+
+  transposeSelection(semitones: number): boolean {
+    if (!this.canTransposeBy(semitones)) return false;
+    const notes = this.selectedNotes();
+    this.store.apply(
+      updatePatch(
+        notes,
+        notes.map((n) => ({ ...n, pitch: n.pitch + semitones })),
+      ),
+    );
+    return true;
+  }
+
+  get canMergeSelection(): boolean {
+    const result = mergeNotePatch(this.store.notes, this.selected);
+    return !result.reason && !(
+      !result.patch.add?.length &&
+      !result.patch.remove?.length &&
+      !result.patch.update?.length
+    );
+  }
+
+  mergeSelection(confirmWarnings: (warnings: string[]) => boolean = (warnings) => window.confirm(warnings.join("\n"))) {
+    const result = mergeNotePatch(this.store.notes, this.selected);
+    if (result.reason || !this.canMergeSelection) return false;
+    if (result.warnings.length && !confirmWarnings(result.warnings)) return false;
+    const keep = result.patch.update?.[0]?.after.id;
+    this.store.apply(result.patch);
+    if (keep) this.selected = new Set([keep]);
+    this.pushState();
+    return true;
+  }
+
+  canSplitAt(displayTime: number): boolean {
+    const at = this.snapped(displayTime, false) + this.delay;
+    return this.selectedNotes().some(
+      (note) =>
+        note.instrument !== "drums" &&
+        at - note.start >= MIN_NOTE_SEC &&
+        note.end - at >= MIN_NOTE_SEC,
+    );
+  }
+
+  splitSelectionAt(displayTime: number): boolean {
+    const at = this.snapped(displayTime, false) + this.delay;
+    const update: NonNullable<Patch["update"]> = [];
+    const add: ProjectNote[] = [];
+    for (const note of this.selectedNotes()) {
+      if (note.instrument === "drums") continue;
+      const patch = splitNotePatch(note, at);
+      update.push(...(patch.update ?? []));
+      add.push(...(patch.add ?? []));
+    }
+    if (update.length === 0) return false;
+    this.store.apply({ update, add });
+    this.selected = new Set([...update.map(({ before }) => before.id), ...add.map(({ id }) => id)]);
+    this.pushState();
+    return true;
+  }
+
+  setSelectionVelocity(velocity: number): boolean {
+    const patch = setVelocityPatch(this.store.notes, this.selected, velocity);
+    if (!patch.update?.length) return false;
+    this.store.apply(patch);
+    this.pushState();
+    return true;
+  }
+
+  moveSelectionToTrack(trackId: string): boolean {
+    const target = this.store.getTrack(trackId);
+    if (!target || this.selected.size === 0) return false;
+    const patch = moveNotesToTrack(this.store.notes, this.selected, target);
+    if (!patch.update?.length) return false;
+    this.store.apply(patch);
+    return true;
+  }
+
+  dropSelectionOnTrack(trackId: string): boolean {
+    if (!this.drag || this.drag.kind !== "note" || !this.drag.started) return false;
+    this.drag = null;
+    this.roll.setOverrides(null);
+    this.roll.setMarquee(null);
+    return this.moveSelectionToTrack(trackId);
+  }
+
+  extractSelection(): ProjectTrack | null {
+    const notes = this.selectedNotes();
+    if (notes.length === 0) return null;
+    const first = notes[0];
+    const source =
+      this.store.getTrack(trackIdOf(first)) ??
+      this.store.tracks.find((track) => track.instrument === first.instrument) ?? {
+        id: trackIdOf(first),
+        name: displayName(first.instrument),
+        instrument: first.instrument,
+        volume: 127,
+      };
+    const target = extractedTrack(source, this.store.tracks);
+    const patch = extractNotesToTrack(this.store.notes, this.selected, source, target);
+    if (!patch.addTrack) return null;
+    this.store.apply(patch);
+    return target;
+  }
+
+  copySelectionToTrack(trackId: string): boolean {
+    const target = this.store.getTrack(trackId);
+    if (!target || this.selected.size === 0) return false;
+    const patch = copyNotesToTrack(this.selectedNotes(), this.selected, target);
+    if (!patch.add?.length) return false;
+    this.store.apply(patch);
+    this.selected = new Set(patch.add.map((note) => note.id));
+    this.pushState();
+    return true;
   }
 
   private snapped(displayTime: number, bypass: boolean): number {
@@ -363,7 +564,15 @@ export class RollEditor {
     const display = this.snapped(timeAtX(x, view), false);
     const start = Math.max(0, display + this.delay);
     const length = Math.max(gridStep(display, this.grid) * 2, MIN_NOTE_SEC);
-    const note = { id: crypto.randomUUID(), instrument, pitch, start, end: start + length };
+    const track = this.store.tracks.find((candidate) => candidate.instrument === instrument);
+    const note = {
+      id: crypto.randomUUID(),
+      instrument,
+      ...(track ? { trackId: track.id } : {}),
+      pitch,
+      start,
+      end: start + length,
+    };
     this.store.apply({ add: [note] });
     this.selected = new Set([note.id]);
     this.audio.audition(instrument, pitch);
@@ -427,6 +636,8 @@ export class RollEditor {
       else this.undo();
     } else if (ctrl && key === "y") {
       this.redo();
+    } else if (ctrl && key === "j") {
+      this.mergeSelection();
     } else if (ctrl && key === "c") {
       this.clipboard = this.selectedNotes();
     } else if (ctrl && key === "v") {
@@ -445,9 +656,9 @@ export class RollEditor {
     } else if (e.key === "ArrowRight") {
       this.nudge(1, 0);
     } else if (e.key === "ArrowUp") {
-      this.nudge(0, 1);
+      this.nudge(0, e.shiftKey ? 12 : 1);
     } else if (e.key === "ArrowDown") {
-      this.nudge(0, -1);
+      this.nudge(0, e.shiftKey ? -12 : -1);
     } else {
       return false;
     }

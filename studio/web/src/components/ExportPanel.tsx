@@ -1,10 +1,18 @@
 import { unzipSync } from "fflate";
 import { Download, FileMusic, FileText, LoaderCircle, Music4 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, type ChosenKey, type ProjectDoc, type ProjectNote, type ScoreExport } from "../api";
+import {
+  api,
+  type ChosenKey,
+  type CustomInstrument,
+  type ProjectDoc,
+  type ProjectNote,
+  type ScoreExport,
+} from "../api";
 import { exportMidi, saveBlob, type NoteCleanup, type TimingOverrides } from "../export";
 import { displayName } from "../instruments";
-import { renderAudio } from "../renderAudio";
+import { createTrackFile } from "../editor/trackFile";
+import { renderAudio, type OfflineCustomPreset } from "../renderAudio";
 import { engravingKey, fretboardRequest } from "../score";
 import { METERS } from "../pianoroll";
 import { Button, Checkbox, Segmented, Select, SidePanel } from "./ui";
@@ -59,13 +67,13 @@ function FormatButton(props: {
 }
 
 /** A PDF's name: file names also carry MuseScore's own name for the instrument. */
-function fileLabel(file: string, instruments: string[]): string {
+function fileLabel(file: string, instruments: string[], labels: Record<string, string>): string {
   if (file === "full_score.pdf") return "Full score";
   const stem = file.replace(/^\d+_/, "").replace(/\.pdf$/, "");
   const tab = stem.endsWith("_tab");
   const part = tab ? stem.slice(0, -4) : stem;
   const known = instruments.find((name) => part.endsWith(name.replace("#", "_")));
-  const text = known ? displayName(known) : part.replace(/_/g, " ");
+  const text = known ? labels[known] ?? displayName(known) : part.replace(/_/g, " ");
   return tab ? `${text} tablature` : text;
 }
 
@@ -73,6 +81,8 @@ export function ExportPanel(props: {
   doc: ProjectDoc;
   notes: ProjectNote[];
   names: string[];
+  selectedNoteIds: ReadonlySet<string>;
+  trackVolumes: Record<string, number>;
   chosenKey: ChosenKey | null;
   hasChords: boolean;
   /** Shared with the roll, so bars match everywhere. */
@@ -80,7 +90,7 @@ export function ExportPanel(props: {
   onMeter: (meter: number) => void;
   onClose: () => void;
 }) {
-  const { doc, notes, names, chosenKey, hasChords, meter, onMeter, onClose } = props;
+  const { doc, notes, names, selectedNoteIds, trackVolumes, chosenKey, hasChords, meter, onMeter, onClose } = props;
   const grid = doc.beat_grid;
   const followable = (grid?.beats?.length ?? 0) >= 2;
   const [tempoMap, setTempoMap] = useState(followable && grid?.steady === false);
@@ -91,17 +101,68 @@ export function ExportPanel(props: {
   const [page, setPage] = useState<"a4" | "letter">("a4");
   const [midiStart, setMidiStart] = useState<"audio" | "bar">("audio");
   const [included, setIncluded] = useState<Set<string>>(() => new Set(names));
+  const [trackFileTracks, setTrackFileTracks] = useState<Set<string>>(
+    () => new Set((doc.tracks ?? []).map((track) => track.id)),
+  );
+  const [trackFileSelectedNotes, setTrackFileSelectedNotes] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sheets, setSheets] = useState<SheetFile[] | null>(null);
+  const [tabWarning, setTabWarning] = useState<string | null>(null);
   const archive = useRef<Blob | null>(null);
   const engraved = useRef<{ key: string; result: Promise<ScoreExport> } | null>(null);
   const ready = useRef<HTMLParagraphElement>(null);
 
   const selected = useMemo(
-    () => notes.filter((n) => included.has(n.instrument)),
-    [notes, included],
+    () => notes.filter((n) => included.has(n.instrument)).map((n) => {
+      const track = doc.tracks?.find((candidate) => candidate.id === n.trackId)
+        ?? doc.tracks?.find((candidate) => candidate.instrument === n.instrument);
+      const custom = doc.customInstruments?.find(
+        (instrument) => instrument.id === track?.customInstrumentId,
+      );
+      return {
+        ...n,
+        volume: trackVolumes[n.instrument] ?? doc.trackVolumes?.[n.instrument] ?? 127,
+        track_name: track?.name ?? custom?.name ?? displayName(n.instrument),
+        ...(custom ? { midi_program: custom.gmFallbackProgram } : {}),
+      };
+    }),
+    [notes, included, trackVolumes, doc.trackVolumes, doc.tracks, doc.customInstruments],
   );
+  const musicXmlTrackFile = useMemo(() => {
+    const trackIds = new Set<string>();
+    const nativeNotes = selected.map((note) => {
+      const track = doc.tracks?.find((candidate) => candidate.id === note.trackId)
+        ?? doc.tracks?.find((candidate) => candidate.instrument === note.instrument);
+      const trackId = note.trackId ?? track?.id;
+      if (trackId) trackIds.add(trackId);
+      return { ...note, ...(trackId ? { trackId } : {}) };
+    });
+    return createTrackFile({ ...doc, notes: nativeNotes }, trackIds);
+  }, [selected, doc]);
+  const trackNames = useMemo(
+    () => Object.fromEntries((doc.tracks ?? []).map((track) => [track.instrument, track.name])),
+    [doc.tracks],
+  );
+  const offlinePresets = useMemo<OfflineCustomPreset[]>(() => {
+    const used = new Set(selected.map((note) => note.instrument));
+    return (doc.tracks ?? []).flatMap((track) => {
+      if (!used.has(track.instrument)) return [];
+      const custom: CustomInstrument | undefined = doc.customInstruments?.find(
+        (instrument) => instrument.id === track.customInstrumentId,
+      );
+      if (!custom) return [];
+      const soundfont = doc.soundfonts?.find((font) => font.id === custom.soundfontId);
+      return [{
+        trackName: custom.name,
+        soundfontId: custom.soundfontId,
+        bankMSB: custom.bankMSB,
+        bankLSB: custom.bankLSB,
+        program: custom.program,
+        bankOffset: soundfont?.bankOffset ?? 0,
+      }];
+    });
+  }, [selected, doc.tracks, doc.customInstruments, doc.soundfonts]);
 
   const timing: TimingOverrides = {
     bpm: null,
@@ -118,7 +179,7 @@ export function ExportPanel(props: {
     trim_leading_bars: midiStart === "bar",
   };
   const stem = doc.name;
-  const mp3Name = doc.audio_name.replace(/[.][a-zA-Z0-9]+$/, "") + ".mp3";
+  const mp3Name = (doc.audio_name || stem).replace(/[.][a-zA-Z0-9]+$/, "") + ".mp3";
 
   async function run(task: string, work: () => Promise<void>) {
     setBusy(task);
@@ -135,13 +196,25 @@ export function ExportPanel(props: {
   const midi = () => exportMidi(selected, grid, timing, cleanup);
 
   const scoreBody = () => ({
-    notes: selected.map(({ instrument, pitch, start, end }) => ({ instrument, pitch, start, end })),
+    notes: selected.map(({ instrument, pitch, start, end, volume, velocity, track_name, midi_program, trackId }) => ({
+      instrument,
+      pitch,
+      start,
+      end,
+      volume,
+      velocity,
+      track_name,
+      track_id: trackId ?? doc.tracks?.find((track) => track.instrument === instrument)?.id,
+      midi_program,
+    })),
     beat_grid: grid && { ...grid, onset_delay: grid.onset_delay ?? 0, steady: grid.steady ?? true, beats: grid.beats ?? null },
     options: { ...timing, ...cleanup, fill_gaps: 0.25 },
     key: chosenKey,
     chords,
     page,
     fretboard: fretboardRequest(doc.fretboard),
+    track_names: trackNames,
+    muscriptor_metadata: musicXmlTrackFile,
     sync: { score_filename: `${stem}.musicxml`, audio_filename: mp3Name, audio_duration: doc.duration ?? null },
   });
 
@@ -164,6 +237,7 @@ export function ExportPanel(props: {
   // Prepared PDFs show the options they were made with, so they end with them.
   useEffect(() => {
     setSheets(null);
+    setTabWarning(null);
     archive.current = null;
   }, [tempoMap, beatScale, meter, rhythm, chords, page, included, doc.fretboard]);
 
@@ -178,7 +252,7 @@ export function ExportPanel(props: {
   return (
     <SidePanel
       title="Export"
-      subtitle="Download editable files, sheet music, your original audio or a synth render."
+      subtitle="Download editable files, sheet music or a synth render."
       onClose={onClose}
     >
       {grid ? (
@@ -240,7 +314,7 @@ export function ExportPanel(props: {
           {names.map((name) => (
             <Checkbox
               key={name}
-              label={displayName(name)}
+              label={trackNames[name] ?? displayName(name)}
               checked={included.has(name)}
               onChange={(on) => {
                 const next = new Set(included);
@@ -286,6 +360,55 @@ export function ExportPanel(props: {
       </Section>
 
       <Section title="Download">
+        <div className="rounded-control border border-line p-3">
+          <p className="text-[13px] font-medium text-content">MuScriptor tracks</p>
+          <p className="mb-2 text-xs text-muted">
+            Portable native tracks with timing, mixer and custom-instrument metadata.
+          </p>
+          <div className="max-h-32 space-y-1 overflow-y-auto">
+            {(doc.tracks ?? []).map((track) => (
+              <Checkbox
+                key={track.id}
+                label={track.name}
+                checked={trackFileTracks.has(track.id)}
+                onChange={(on) => {
+                  const next = new Set(trackFileTracks);
+                  if (on) next.add(track.id);
+                  else next.delete(track.id);
+                  setTrackFileTracks(next);
+                }}
+              />
+            ))}
+          </div>
+          <Checkbox
+            label={`Only selected notes (${selectedNoteIds.size})`}
+            hint="Otherwise, all notes from the checked tracks are exported."
+            checked={trackFileSelectedNotes}
+            disabled={!selectedNoteIds.size}
+            onChange={setTrackFileSelectedNotes}
+          />
+          <Button
+            className="mt-2 w-full"
+            disabled={anyBusy || !trackFileTracks.size || (trackFileSelectedNotes && !selectedNoteIds.size)}
+            onClick={() =>
+              run("mustrack", async () => {
+                const portable = createTrackFile(
+                  { ...doc, notes },
+                  trackFileTracks,
+                  trackFileSelectedNotes ? new Set(selectedNoteIds) : undefined,
+                );
+                const filename = `${stem.replace(/[<>:"/\\|?*]/g, "_") || "project"}.mustrack`;
+                saveBlob(
+                  new Blob([JSON.stringify(portable, null, 2)], { type: "application/json" }),
+                  filename,
+                );
+              })
+            }
+          >
+            {busy === "mustrack" ? <LoaderCircle size={14} className="animate-spin" /> : <Download size={14} />}
+            Download .mustrack
+          </Button>
+        </div>
         <div className="flex gap-2">
           <FormatButton
             title="MIDI"
@@ -324,29 +447,30 @@ export function ExportPanel(props: {
           />
         </div>
         <div className="flex gap-2">
-          <FormatButton
-            title="Original audio"
-            extension=".mp3"
-            busy={busy === "original"}
-            disabled={anyBusy}
-            onClick={() =>
-              run("original", async () => {
-                // Saved under the name the sync data gives, so other apps can match it.
-                saveBlob(await api.audioMp3(doc.id), mp3Name);
-              })
-            }
-          />
+          {doc.audio_file && (
+            <FormatButton
+              title="Original audio"
+              extension=".mp3"
+              busy={busy === "original"}
+              disabled={anyBusy}
+              onClick={() =>
+                run("original", async () => {
+                  saveBlob(await api.audioMp3(doc.id), mp3Name);
+                })
+              }
+            />
+          )}
           <FormatButton
             title="Synth render"
             extension=".mp3"
             busy={busy === "wav"}
             disabled={anyBusy || noneOn}
-            onClick={() => run("wav", async () => saveBlob(await api.wavToMp3(await renderAudio(await midi())), `${stem} (synth render).mp3`))}
+            onClick={() => run("wav", async () => saveBlob(await api.wavToMp3(await renderAudio(await midi(), offlinePresets)), `${stem} (synth render).mp3`))}
           />
         </div>
         <p className="-mt-1 text-xs text-muted">
-          Original audio is your recording, for use with MusicXML and Sync data. Synth render is the
-          transcription played back by a synthesizer.
+          {doc.audio_file && "Original audio is your recording, for use with MusicXML and Sync data. "}
+          Synth render is the notes played back by a synthesizer.
         </p>
 
         <div className="rounded-control border border-line p-3">
@@ -358,7 +482,7 @@ export function ExportPanel(props: {
               </p>
               <p className="text-xs text-muted">
                 {doc.fretboard?.tab
-                  ? `Full score, each instrument, and ${displayName(doc.fretboard.tab).toLowerCase()} tablature.`
+                  ? `Full score, each instrument, and ${(trackNames[doc.fretboard.tab] ?? displayName(doc.fretboard.tab)).toLowerCase()} tablature.`
                   : "Full score and each instrument. Choose a track for tablature in the Score tab."}
               </p>
             </div>
@@ -385,6 +509,8 @@ export function ExportPanel(props: {
                 const zip = await api.scorePdf(scoreBody());
                 archive.current = zip;
                 const files = unzipSync(new Uint8Array(await zip.arrayBuffer()));
+                const warning = files["tablature-warning.txt"];
+                setTabWarning(warning ? new TextDecoder().decode(warning) : null);
                 setSheets(
                   Object.entries(files)
                     .filter(([name]) => name.endsWith(".pdf"))
@@ -412,6 +538,11 @@ export function ExportPanel(props: {
               Your PDFs are ready. Choose one to download.
             </p>
           )}
+          {tabWarning && (
+            <p role="status" className="mt-2 text-[13px] text-warn">
+              Tablature warning: {tabWarning}
+            </p>
+          )}
           {sheets && (
             <ul className="mt-2 flex flex-col">
               {sheets.map((file) => (
@@ -424,7 +555,7 @@ export function ExportPanel(props: {
                     className="flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-left text-[13px] text-content hover:bg-raised"
                   >
                     <FileMusic size={14} className="shrink-0 text-muted" />
-                    <span className="min-w-0 flex-1 truncate">{fileLabel(file.name, names)}</span>
+                    <span className="min-w-0 flex-1 truncate">{fileLabel(file.name, names, trackNames)}</span>
                     <Download size={14} className="shrink-0 text-muted" />
                   </button>
                 </li>

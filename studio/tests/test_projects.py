@@ -61,6 +61,67 @@ def test_round_trip_keeps_exact_values(client):
     assert back["updated"] >= doc["updated"]
 
 
+def test_score_only_projects_persist_without_source_audio(client):
+    response = client.post(
+        "/studio/api/projects/score-only",
+        json={"name": "Blank arrangement"},
+    )
+    assert response.status_code == 200
+    doc = response.json()
+    assert doc["name"] == "Blank arrangement"
+    assert doc["status"] == "completed"
+    assert doc["audio_file"] is None
+    assert doc["notes"] == []
+    assert client.get(f"/studio/api/projects/{doc['id']}").json()["audio_file"] is None
+    assert client.get("/studio/api/projects").status_code == 200
+    assert client.get(f"/studio/api/projects/{doc['id']}/audio").status_code == 404
+    doc["notes"] = [{
+        "id": "score-note",
+        "trackId": "score-track",
+        "instrument": "violin",
+        "pitch": 60,
+        "start": 2.5,
+        "end": 3.0,
+    }]
+    assert client.put(f"/studio/api/projects/{doc['id']}", json=doc).status_code == 200
+    assert client.get(f"/studio/api/projects/{doc['id']}").json()["notes"] == doc["notes"]
+
+
+def test_round_trip_keeps_editor_track_range_and_velocity_metadata(client):
+    doc = create(client)
+    doc.update(
+        status="completed",
+        notes=[
+            {
+                "id": "note-1",
+                "instrument": "violin",
+                "trackId": "track-1",
+                "pitch": 74,
+                "start": 0.25,
+                "end": 0.75,
+                "velocity": 63,
+            }
+        ],
+        tracks=[
+            {
+                "id": "track-1",
+                "name": "Lead",
+                "instrument": "violin",
+                "volume": 81,
+                "rangeLow": 58,
+                "rangeHigh": 96,
+            }
+        ],
+        key={"tonic": 2, "mode": "minor"},
+    )
+    assert client.put(f"/studio/api/projects/{doc['id']}", json=doc).status_code == 200
+    back = client.get(f"/studio/api/projects/{doc['id']}").json()
+
+    assert back["notes"] == doc["notes"]
+    assert back["tracks"] == doc["tracks"]
+    assert back["key"] == doc["key"]
+
+
 def test_audio_bytes_are_preserved(client):
     doc = create(client, body=bytes(range(256)) * 10)
     r = client.get(f"/studio/api/projects/{doc['id']}/audio")

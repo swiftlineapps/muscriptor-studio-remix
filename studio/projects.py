@@ -28,6 +28,10 @@ class ProjectNotFoundError(KeyError):
     pass
 
 
+class ProjectAudioMissingError(ProjectNotFoundError):
+    """The project exists but has no original recording."""
+
+
 class ProjectInUseError(RuntimeError):
     """The project's files can't be moved, so it was left as it was."""
 
@@ -85,6 +89,32 @@ class ProjectStore:
         self._write(path, doc)
         return doc
 
+    def create_score_only(self, name: str = "Untitled score", **fields: Any) -> dict[str, Any]:
+        project_id = uuid.uuid4().hex
+        path = self.root / project_id
+        path.mkdir(parents=True)
+        now = time.time()
+        doc = {
+            "name": Path(name).stem.strip() or "Untitled score",
+            "status": "completed",
+            "model": None,
+            "notes": [],
+            "tracks": [],
+            "beat_grid": None,
+            "meter": None,
+            "key": None,
+            "audio_name": "",
+            "audio_file": None,
+            "duration": None,
+            **fields,
+            "id": project_id,
+            "created": now,
+            "updated": now,
+            "opened": now,
+        }
+        self._write(path, doc)
+        return doc
+
     def get(self, project_id: str) -> dict[str, Any]:
         with self._lock:
             return self._read(self._dir(project_id))
@@ -113,7 +143,8 @@ class ProjectStore:
 
     def _store_length(self, path: Path, doc: dict[str, Any]) -> float | None:
         """Read an older project's audio length, once, and keep it."""
-        length = _audio_length(path / doc.get("audio_file", ""))
+        audio_file = doc.get("audio_file")
+        length = _audio_length(path / audio_file) if audio_file else None
         # Outside the lock: an MP3 can take seconds to measure.
         try:
             with self._lock:
@@ -128,8 +159,11 @@ class ProjectStore:
 
     @staticmethod
     def _size(path: Path, doc: dict[str, Any]) -> int:
+        audio_file = doc.get("audio_file")
+        if not audio_file:
+            return 0
         try:
-            return (path / doc.get("audio_file", "")).stat().st_size
+            return (path / audio_file).stat().st_size
         except OSError:
             return 0
 
@@ -177,6 +211,8 @@ class ProjectStore:
     def audio_path(self, project_id: str) -> tuple[Path, str]:
         path = self._dir(project_id)
         doc = self.get(project_id)
+        if not doc.get("audio_file"):
+            raise ProjectAudioMissingError(project_id)
         audio = path / doc["audio_file"]
         media_type = mimetypes.guess_type(audio.name)[0] or "application/octet-stream"
         return audio, media_type

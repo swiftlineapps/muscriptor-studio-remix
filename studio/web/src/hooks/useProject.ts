@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { api, type Analysis, type ChosenKey, type Fretboard, type ProjectDoc, type ProjectNote } from "../api";
+import {
+  api,
+  type Analysis,
+  type ChosenKey,
+  type CustomInstrument,
+  type Fretboard,
+  type ProjectDoc,
+  type ProjectNote,
+  type SoundFontReference,
+} from "../api";
 import type { AudioEngine } from "../audio";
 import { instrumentColor, resetInstrumentColors } from "../colors";
 import type { RetranscribeRequest } from "../components/RetranscribeDialog";
@@ -7,6 +16,9 @@ import { Autosaver, type SaveState } from "../editor/autosave";
 import { replacedSpan, replaceRange } from "../editor/gestures";
 import { NoteStore } from "../editor/noteStore";
 import { RollEditor } from "../editor/rollEditor";
+import { normalizeProject } from "../editor/tracks";
+import { rangeCorrectionPatch, type RangeCorrection } from "../editor/instrumentRanges";
+import { previewSongTranspose, transposeKey } from "../editor/songTranspose";
 import { metronomeClicks } from "../metronome";
 import type { BeatGrid, PianoRoll } from "../pianoroll";
 import type { ProgressEstimator } from "../progress";
@@ -24,6 +36,7 @@ function displayNotes(stored: ProjectNote[], grid: BeatGrid | null) {
   return stored.map((n) => ({
     id: n.id,
     instrument: n.instrument,
+    velocity: n.velocity,
     pitch: n.pitch,
     start: n.start - delay,
     end: n.end - delay,
@@ -34,6 +47,37 @@ function displayNotes(stored: ProjectNote[], grid: BeatGrid | null) {
 export function gridWithMeter(doc: ProjectDoc | null): BeatGrid | null {
   const grid = doc?.beat_grid ?? null;
   return grid && doc?.meter ? { ...grid, beats_per_bar: doc.meter } : grid;
+}
+
+export function gridForMeter(
+  grid: BeatGrid | null,
+  meter: number | null,
+): BeatGrid {
+  const base = grid ?? {
+    bpm: 120,
+    beats_per_bar: 4,
+    first_downbeat: 0,
+    onset_delay: 0,
+    steady: true,
+    beats: null,
+  };
+  return {
+    ...base,
+    beats_per_bar: meter ?? (grid ? grid.beats_per_bar : 4),
+  };
+}
+
+export function gridForTempo(
+  grid: BeatGrid | null,
+  meter: number | null,
+  bpm: number,
+): BeatGrid {
+  return {
+    ...gridForMeter(grid, meter),
+    bpm,
+    steady: true,
+    beats: null,
+  };
 }
 
 /** One project: loading it, transcribing it, its notes, and keeping it saved. */
@@ -85,6 +129,19 @@ export function useProject(deps: {
     const shown = displayNotes(store.notes, current?.beat_grid ?? null);
     const last = shown.reduce((end, n) => Math.max(end, n.end), 0);
     rollRef.current?.setNotes(shown);
+    const routes = Object.fromEntries(
+      store.tracks.flatMap((track) => {
+        const definition = current?.customInstruments?.find(
+          (instrument) => instrument.id === track.customInstrumentId,
+        );
+        if (!definition) return [];
+        const bankOffset = current?.soundfonts?.find(
+          (soundfont) => soundfont.id === definition.soundfontId,
+        )?.bankOffset ?? 0;
+        return [[track.instrument, { ...definition, bankOffset }]];
+      }),
+    );
+    audio.setCustomInstrumentRoutes(routes);
     audio.replaceNotes(
       shown,
       last > 0 ? last + 0.3 : null,
@@ -118,8 +175,22 @@ export function useProject(deps: {
   function updateDoc(patch: Partial<ProjectDoc>) {
     const current = docRef.current;
     if (!current) return;
-    setDoc({ ...current, ...patch });
+    const next = { ...current, ...patch };
+    setDoc(next);
+    if ("beat_grid" in patch || "meter" in patch) {
+      rollRef.current?.setGridLines(gridWithMeter(next));
+      editorRef.current?.setGrid(next.beat_grid);
+      if (storeRef.current) syncNotes(storeRef.current);
+    }
     saverRef.current?.changed();
+  }
+
+  function renameProject(name: string): boolean {
+    const current = docRef.current;
+    const next = name.trim().slice(0, 160);
+    if (!current || !next || next === current.name) return false;
+    updateDoc({ name: next });
+    return true;
   }
 
   /** Earliest first, as the instruments arrive during a live transcription. */
@@ -129,15 +200,17 @@ export function useProject(deps: {
 
   /** Start editing `saved`: one store, followed by the roll and playback. */
   function showProject(saved: ProjectDoc) {
-    assignColors(saved.notes);
-    const store = new NoteStore(saved.notes);
+    const project = normalizeProject(saved);
+    setDoc(project);
+    assignColors(project.notes);
+    const store = new NoteStore(project.notes, project.tracks);
     storeRef.current = store;
-    rollRef.current?.setGridLines(gridWithMeter(saved));
+    rollRef.current?.setGridLines(gridWithMeter(project));
     syncNotes(store);
     // A live transcription leaves the view at its end.
     rollRef.current?.showStart();
     const editor = new RollEditor(store, rollRef.current!, audio, onRedraw);
-    editor.setGrid(saved.beat_grid);
+    editor.setGrid(project.beat_grid);
     editorRef.current = editor;
     saverRef.current?.close();
     const saver = new Autosaver(
@@ -146,6 +219,12 @@ export function useProject(deps: {
     );
     saverRef.current = saver;
     store.subscribe(() => {
+      const tracks = store.tracks;
+      setDoc({
+        ...docRef.current!,
+        tracks,
+        trackVolumes: Object.fromEntries(tracks.map((track) => [track.instrument, track.volume])),
+      });
       syncNotes(store);
       editor.rebuild();
       saver.changed();
@@ -258,16 +337,22 @@ export function useProject(deps: {
       // The bars stay: it's the same recording.
       const outcome = await transcribe(file, hints, { live: whole, detectTempo: false });
       if (!outcome || !mounted.current) return;
-      const found = outcome.notes
+      const retimed = outcome.notes
         .map((n) => ({
           ...n,
           start: n.start + (target?.start ?? 0),
           end: n.end + (target?.start ?? 0),
         }))
         .filter((n) => !target || n.start < target.end + delay);
+      const prepared = normalizeProject({ ...current, notes: retimed, tracks: store.tracks });
+      const found = prepared.notes;
       if (outcome.stopped && found.length === 0) return;
       const { from, to } = replacedSpan(found, target, delay, outcome.stopped);
-      store.apply(replaceRange(store.notes, found, from, to));
+      const knownTracks = new Set(store.tracks.map((track) => track.id));
+      store.apply({
+        ...replaceRange(store.notes, found, from, to),
+        addTrack: (prepared.tracks ?? []).filter((track) => !knownTracks.has(track.id)),
+      });
       replaced = true;
       // Only now: a run that failed leaves the project as it was.
       updateDoc({ hints, model });
@@ -293,12 +378,14 @@ export function useProject(deps: {
         const loaded = await api.getProject(id);
         // Only the Library's order depends on this.
         api.markOpened(id).catch(() => {});
-        const file = await api.audioFile(loaded);
+        const file = loaded.audio_file ? await api.audioFile(loaded) : null;
         if (cancelled) return;
         fileRef.current = file;
         setDoc(loaded);
-        // Awaited: the metronome runs to the end of the audio.
-        await audio.loadWav(file).catch(() => {});
+        if (file) {
+          // Awaited: the metronome runs to the end of the audio.
+          await audio.loadWav(file).catch(() => {});
+        }
         if (cancelled) return;
         if (loaded.status === "completed" || loaded.status === "partial") {
           showProject(loaded);
@@ -330,9 +417,21 @@ export function useProject(deps: {
 
   /** Rebar the roll and metronome. Notes and their times stay as they are. */
   const chooseMeter = (meter: number | null) => {
-    updateDoc({ meter });
-    rollRef.current?.setGridLines(gridWithMeter(docRef.current));
-    if (storeRef.current) syncNotes(storeRef.current);
+    const current = docRef.current;
+    if (!current) return;
+    updateDoc({
+      meter,
+      beat_grid: gridForMeter(current.beat_grid, meter),
+    });
+  };
+
+  const chooseTempo = (bpm: number) => {
+    const current = docRef.current;
+    if (!current || !Number.isFinite(bpm) || bpm < 1 || bpm > 1000) return;
+    updateDoc({
+      beat_grid: gridForTempo(current.beat_grid, current.meter ?? null, bpm),
+      tempo_map: [{ beat: 0, bpm }],
+    });
   };
 
   /** Tab and chord diagram choices. The score follows; notes stay as they are. */
@@ -340,10 +439,100 @@ export function useProject(deps: {
     updateDoc({ fretboard });
   };
 
+  const addCustomInstrument = (instrument: CustomInstrument, soundfont: SoundFontReference) => {
+    const current = docRef.current;
+    if (!current) return;
+    updateDoc({
+      customInstruments: [...(current.customInstruments ?? []), instrument],
+      soundfonts: [...(current.soundfonts ?? []), soundfont],
+    });
+  };
+
+  const setTrackVolume = (identity: string, value: number) => {
+    const store = storeRef.current;
+    const track = store?.tracks.find((candidate) => candidate.id === identity || candidate.instrument === identity);
+    if (!store || !track) return;
+    const volume = Math.max(0, Math.min(127, Math.round(value)));
+    if (track.volume === volume) return;
+    store.apply({ updateTrack: [{ before: track, after: { ...track, volume } }] });
+  };
+
+  const setTrackRange = (
+    identity: string,
+    range: { low: number | null; high: number | null },
+  ): boolean => {
+    const store = storeRef.current;
+    const track = store?.tracks.find((candidate) => candidate.id === identity);
+    if (!store || !track || (range.low !== null && range.high !== null && range.low > range.high)) {
+      return false;
+    }
+    if (track.rangeLow === range.low && track.rangeHigh === range.high) return true;
+    store.apply({
+      updateTrack: [
+        { before: track, after: { ...track, rangeLow: range.low, rangeHigh: range.high } },
+      ],
+    });
+    return true;
+  };
+
+  const transposeSong = (semitones: number) => {
+    const store = storeRef.current;
+    const current = docRef.current;
+    if (!store || !current) return null;
+    const preview = previewSongTranspose(store.notes, store.tracks, semitones);
+    if (preview.invalidPitches.length || preview.changed === 0) return preview;
+    const beforeKey = current.key ?? null;
+    const afterKey = beforeKey ? transposeKey(beforeKey, semitones) : beforeKey;
+    const effect = {
+      undo: () => updateDoc({ key: beforeKey }),
+      redo: () => updateDoc({ key: afterKey }),
+    };
+    store.apply({
+      ...preview.patch,
+      effect,
+    });
+    effect.redo();
+    return preview;
+  };
+
+  const applyRangeCorrections = (corrections: RangeCorrection[]): boolean => {
+    const patch = rangeCorrectionPatch(corrections);
+    if (!patch.update?.length || !storeRef.current) return false;
+    storeRef.current.apply(patch);
+    return true;
+  };
+
   /** Point the tab at another track, if it is on `from` now. Null means no tab. */
   const moveTab = (from: string | null, to: string | null) => {
     const fretboard = docRef.current?.fretboard;
     if ((fretboard?.tab ?? null) === from && fretboard) updateDoc({ fretboard: { ...fretboard, tab: to } });
+  };
+
+  const mergeTransferredMetadata = (
+    customInstruments: NonNullable<ProjectDoc["customInstruments"]>,
+    soundfonts: NonNullable<ProjectDoc["soundfonts"]>,
+  ) => {
+    const current = docRef.current;
+    if (!current) return;
+    updateDoc({
+      customInstruments: [
+        ...(current.customInstruments ?? []),
+        ...customInstruments.filter((item) => !current.customInstruments?.some((existing) => existing.id === item.id)),
+      ],
+      soundfonts: [
+        ...(current.soundfonts ?? []),
+        ...soundfonts.filter((item) => !current.soundfonts?.some((existing) => existing.id === item.id)),
+      ],
+    });
+  };
+
+  const removeTransferredMetadata = (customIds: Set<string>, soundfontIds: Set<string>) => {
+    const current = docRef.current;
+    if (!current) return;
+    updateDoc({
+      customInstruments: (current.customInstruments ?? []).filter((item) => !customIds.has(item.id)),
+      soundfonts: (current.soundfonts ?? []).filter((item) => !soundfontIds.has(item.id)),
+    });
   };
 
   /** Save a list of instruments for a project still waiting to be transcribed. */
@@ -355,6 +544,7 @@ export function useProject(deps: {
 
   return {
     doc,
+    updateDoc,
     phase,
     working: phase === "transcribing" || background,
     notes,
@@ -371,8 +561,17 @@ export function useProject(deps: {
     retranscribe,
     chooseKey,
     chooseMeter,
+    chooseTempo,
     chooseFretboard,
+    addCustomInstrument,
+    setTrackVolume,
+    setTrackRange,
+    transposeSong,
+    applyRangeCorrections,
     moveTab,
+    renameProject,
+    mergeTransferredMetadata,
+    removeTransferredMetadata,
     saveHints,
     stop() {
       setStopping(true);

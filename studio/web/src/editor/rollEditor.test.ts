@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectNote } from "../api";
+import type { ProjectTrack } from "../api";
 import type { AudioEngine } from "../audio";
 import type { BeatGrid, PianoRoll } from "../pianoroll";
 import { NoteStore } from "./noteStore";
@@ -31,8 +32,8 @@ const stored = (id: string, pitch: number, shownStart: number, shownEnd: number)
 const X = (t: number) => view.keyWidth + t * view.pxPerSec;
 const Y = (p: number) => (view.pitchTop - p) * view.rowH + view.rowH / 2;
 
-function setup(notes: ProjectNote[], g: BeatGrid | null = grid) {
-  const store = new NoteStore(notes);
+function setup(notes: ProjectNote[], g: BeatGrid | null = grid, tracks: ProjectTrack[] = []) {
+  const store = new NoteStore(notes, tracks);
   const roll = {
     view: () => view,
     headerHeight: 26,
@@ -173,6 +174,190 @@ describe("RollEditor", () => {
     editor.key(key("Delete"));
     expect(store.notes).toEqual([]);
     editor.key(key("z", { ctrlKey: true }));
+    expect(store.get("a")).toEqual(original);
+  });
+
+  it("preserves a group when opening a context menu on a selected note", () => {
+    const { editor } = setup([stored("a", 60, 1, 2), stored("b", 64, 3, 4), stored("c", 67, 5, 6)]);
+    editor.down(X(1.5), Y(60), false);
+    editor.up();
+    editor.down(X(3.5), Y(64), true);
+    editor.up();
+
+    expect(editor.contextMenuAt(X(1.5), Y(60))?.id).toBe("a");
+    expect(new Set(editor.selectedNoteIds)).toEqual(new Set(["a", "b"]));
+    expect(editor.contextMenuAt(X(5.5), Y(67))?.id).toBe("c");
+    expect(new Set(editor.selectedNoteIds)).toEqual(new Set(["c"]));
+  });
+
+  it("selects notes on the active track by pitch and by whole track", () => {
+    const { editor } = setup([
+      stored("a", 60, 1, 2),
+      stored("b", 64, 3, 4),
+      { ...stored("other", 60, 5, 6), instrument: "cello" },
+    ]);
+    editor.selectPitch(60, "same");
+    expect(new Set(editor.selectedNoteIds)).toEqual(new Set(["a"]));
+    editor.selectPitch(60, "above");
+    expect(new Set(editor.selectedNoteIds)).toEqual(new Set(["b"]));
+    editor.selectPitch(60, "below");
+    expect(editor.selectedNoteIds.size).toBe(0);
+    editor.selectTrack();
+    expect(new Set(editor.selectedNoteIds)).toEqual(new Set(["a", "b"]));
+  });
+
+  it("selects out-of-range pitched notes using stable track ranges, excluding drums", () => {
+    const violin: ProjectTrack = {
+      id: "violin",
+      name: "Violin",
+      instrument: "violin",
+      volume: 127,
+      rangeLow: 55,
+      rangeHigh: 103,
+    };
+    const { editor } = setup(
+      [
+        { ...stored("low", 54, 1, 2), trackId: violin.id },
+        { ...stored("in", 55, 3, 4), trackId: violin.id },
+        { ...stored("drum", 30, 5, 6), instrument: "drums" },
+      ],
+      grid,
+      [violin, { id: "drums", name: "Drums", instrument: "drums", volume: 127 }],
+    );
+
+    editor.selectOutOfRange();
+    expect(new Set(editor.selectedNoteIds)).toEqual(new Set(["low"]));
+  });
+
+  it("transposes by semitones only when all selected pitches remain valid", () => {
+    const { store, editor } = setup([stored("a", 60, 1, 2), stored("b", 125, 3, 4)]);
+    editor.selectPitch(60, "same");
+    expect(editor.canTransposeBy(12)).toBe(true);
+    expect(editor.transposeSelection(12)).toBe(true);
+    expect(store.get("a")!.pitch).toBe(72);
+    editor.selectTrack();
+    const before = store.notes;
+    expect(editor.canTransposeBy(12)).toBe(false);
+    expect(editor.transposeSelection(12)).toBe(false);
+    expect(store.notes).toBe(before);
+  });
+
+  it("merges a selected group into one note with warning confirmation and undo", () => {
+    const first = stored("a", 60, 1, 2);
+    const second = stored("b", 60, 3, 4);
+    const { store, editor } = setup([first, second]);
+    editor.selectTrack();
+    const confirm = vi.fn(() => true);
+
+    expect(editor.mergeSelection(confirm)).toBe(true);
+    expect(confirm).toHaveBeenCalledWith(["The merge fills a long gap."]);
+    expect(store.notes).toEqual([{ ...first, end: second.end }]);
+    store.undo();
+    expect(store.notes).toEqual([first, second]);
+  });
+
+  it("splits selected notes on the displayed grid while storing onset delay and supports undo", () => {
+    const original = stored("a", 60, 1, 2);
+    const { store, editor } = setup([original]);
+    editor.selectTrack();
+
+    expect(editor.canSplitAt(1.53)).toBe(true);
+    expect(editor.splitSelectionAt(1.53)).toBe(true);
+    const [left, right] = store.notes;
+    expect(left.start).toBe(original.start);
+    expect(left.end - DELAY).toBeCloseTo(1.5);
+    expect(right.start - DELAY).toBeCloseTo(1.5);
+    expect(right.end).toBe(original.end);
+    store.undo();
+    expect(store.notes).toEqual([original]);
+  });
+
+  it("sets velocity for the selection as one undoable edit", () => {
+    const original = { ...stored("a", 60, 1, 2), velocity: 100 };
+    const { store, editor } = setup([original]);
+    editor.selectTrack();
+
+    expect(editor.setSelectionVelocity(72)).toBe(true);
+    expect(store.get("a")).toEqual({ ...original, velocity: 72 });
+    store.undo();
+    expect(store.get("a")).toEqual(original);
+  });
+
+  it("uses Shift+Up and Shift+Down for octave steps", () => {
+    const { store, editor } = setup([stored("a", 60, 1, 2)]);
+    editor.down(X(1.5), Y(60), false);
+    editor.up();
+    editor.key(key("ArrowUp", { shiftKey: true }));
+    expect(store.get("a")!.pitch).toBe(72);
+    editor.key(key("ArrowDown", { shiftKey: true }));
+    expect(store.get("a")!.pitch).toBe(60);
+  });
+
+  it("moves the selected notes to an existing track as one undoable edit", () => {
+    const source: ProjectTrack = { id: "source", name: "Violin", instrument: "violin", volume: 74 };
+    const target: ProjectTrack = { id: "target", name: "Cello", instrument: "cello", volume: 42 };
+    const { store, editor } = setup([{ ...stored("a", 60, 1, 2), trackId: source.id }], grid, [source, target]);
+    editor.down(X(1.5), Y(60), false);
+    editor.up();
+
+    expect(editor.moveSelectionToTrack(target.id)).toBe(true);
+    expect(store.get("a")).toMatchObject({ trackId: target.id, instrument: "cello", pitch: 60, start: 1 + DELAY });
+    store.undo();
+    expect(store.get("a")?.trackId).toBe(source.id);
+  });
+
+  it("extracts selected notes with a new stable track in one undoable edit", () => {
+    const source: ProjectTrack = { id: "source", name: "Violin", instrument: "violin", volume: 74 };
+    const original = { ...stored("a", 60, 1, 2), trackId: source.id };
+    const { store, editor } = setup([original], grid, [source]);
+    editor.down(X(1.5), Y(60), false);
+    editor.up();
+
+    const extracted = editor.extractSelection()!;
+    expect(store.get("a")).toMatchObject({ trackId: extracted.id, instrument: extracted.instrument });
+    expect(extracted.volume).toBe(74);
+    store.undo();
+    expect(store.get("a")).toEqual(original);
+    expect(store.tracks).toEqual([source]);
+  });
+
+  it("copies selected notes to a track with new note ids and undo support", () => {
+    const source: ProjectTrack = { id: "source", name: "Violin", instrument: "violin", volume: 74 };
+    const target: ProjectTrack = { id: "target", name: "Cello", instrument: "cello", volume: 42 };
+    const original = { ...stored("a", 60, 1, 2), trackId: source.id };
+    const { store, editor } = setup([original], grid, [source, target]);
+    editor.down(X(1.5), Y(60), false);
+    editor.up();
+
+    expect(editor.copySelectionToTrack(target.id)).toBe(true);
+    expect(store.get("new-id")).toMatchObject({
+      trackId: target.id,
+      instrument: target.instrument,
+      pitch: original.pitch,
+      start: original.start,
+      end: original.end,
+    });
+    store.undo();
+    expect(store.notes).toEqual([original]);
+  });
+
+  it("drops a dragged selection onto a track without committing a canvas move", () => {
+    const source: ProjectTrack = { id: "source", name: "Violin", instrument: "violin", volume: 74 };
+    const target: ProjectTrack = { id: "target", name: "Cello", instrument: "cello", volume: 42 };
+    const original = { ...stored("a", 60, 1, 2), trackId: source.id };
+    const { store, editor } = setup([original], grid, [source, target]);
+    editor.down(X(1.5), Y(60), false);
+    editor.move(X(4), Y(64), false);
+
+    expect(editor.dropSelectionOnTrack(target.id)).toBe(true);
+    expect(store.get("a")).toMatchObject({
+      trackId: target.id,
+      instrument: target.instrument,
+      start: original.start,
+      end: original.end,
+      pitch: original.pitch,
+    });
+    store.undo();
     expect(store.get("a")).toEqual(original);
   });
 

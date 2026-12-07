@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ProjectDoc } from "../api";
 import { metronomeClicks } from "../metronome";
 import type { BeatGrid } from "../pianoroll";
-import { gridWithMeter } from "./useProject";
+import { gridForMeter, gridForTempo, gridWithMeter } from "./useProject";
 
 const grid: BeatGrid = {
   bpm: 120,
@@ -30,5 +30,37 @@ describe("gridWithMeter", () => {
     expect(accents(3)).toEqual([0, 1.5, 3]);
     expect(accents(2)).toEqual([0, 1, 2, 3]);
     expect(grid.beats_per_bar).toBeNull();
+  });
+});
+
+describe("manual tempo and meter", () => {
+  it("creates a regular grid when meter is set without an existing grid", () => {
+    expect(gridForMeter(null, 3)).toEqual({
+      bpm: 120,
+      beats_per_bar: 3,
+      first_downbeat: 0,
+      onset_delay: 0,
+      steady: true,
+      beats: null,
+    });
+  });
+
+  it("sets a fixed tempo while preserving the grid's timing offset", () => {
+    expect(gridForTempo(grid, null, 96)).toEqual({
+      ...grid,
+      bpm: 96,
+      steady: true,
+      beats: null,
+    });
+  });
+
+  it("creates a fixed beat grid when tempo is set without an existing grid", () => {
+    const updatedGrid = gridForTempo(null, null, 96);
+    expect(updatedGrid).toMatchObject({
+      bpm: 96,
+      beats_per_bar: 4,
+      first_downbeat: 0,
+      steady: true,
+    });
   });
 });

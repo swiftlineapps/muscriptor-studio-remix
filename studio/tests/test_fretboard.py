@@ -2,7 +2,16 @@ import random
 
 import pytest
 
-from studio.fretboard import MAX_FRET, TUNINGS, Fret, fit_pitch, fret_groups, refret_group
+from studio.fretboard import (
+    MAX_FRET,
+    TUNINGS,
+    Fret,
+    fit_pitch,
+    fret_groups,
+    is_playable_group,
+    refret_group,
+    separate_string_notes,
+)
 
 
 def frets_by_string(group, strings):
@@ -35,6 +44,51 @@ def test_ukulele_c_chord():
     by_string = {f.string: f.fret for f in result.groups[0]}
     # Strings 1-4 are A, E, C and the high G.
     assert by_string == {4: 0, 3: 0, 2: 0, 1: 3}
+
+
+def test_ukulele_definitions_keep_standard_and_low_g_string_orders():
+    assert TUNINGS["ukulele"] == (69, 64, 60, 67)
+    assert TUNINGS["ukulele_low_g"] == (69, 64, 60, 55)
+
+
+def test_exact_playability_rejects_too_many_notes_and_impossible_fret_spans():
+    assert is_playable_group([60, 64, 67, 72], "ukulele")
+    assert not is_playable_group([55, 60, 64, 67, 72], "ukulele")
+    assert not is_playable_group([47, 54, 58, 59, 63, 66], "guitar")
+
+
+def test_string_separation_distributes_chords_by_actual_fingering():
+    notes = [
+        {"id": f"n{i}", "pitch": pitch, "start": 0.0, "end": 1.0}
+        for i, pitch in enumerate([55, 60, 64, 67, 72])
+    ]
+    result = separate_string_notes(notes, "ukulele_low_g", max_polyphony=4)
+    assert len(result["groups"]) == 2
+    assert sorted(note for group in result["groups"] for note in group) == [f"n{i}" for i in range(5)]
+    assert result["unplayable_note_ids"] == []
+
+
+def test_string_separation_reports_notes_that_cannot_fit_configured_frets():
+    result = separate_string_notes(
+        [{"id": "too-high", "pitch": 100, "start": 0.0, "end": 1.0}],
+        "ukulele",
+        max_fret=4,
+    )
+    assert result["groups"] == [["too-high"]]
+    assert result["unplayable_note_ids"] == ["too-high"]
+
+
+def test_configured_fret_count_limits_the_played_fret():
+    result = fret_groups([[89]], "ukulele", max_fret=24)
+    played = result.groups[0][0]
+    assert played.fret == 20
+    assert played.fret <= 24
+
+
+def test_smaller_fret_count_octave_fits_unreachable_notes():
+    result = fret_groups([[81]], "ukulele", max_fret=10)
+    assert result.groups[0][0].pitch == 69
+    assert result.groups[0][0].fret <= 10
 
 
 def test_ukulele_moves_low_notes_up():

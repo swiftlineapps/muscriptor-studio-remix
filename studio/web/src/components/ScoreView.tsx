@@ -14,6 +14,7 @@ import {
   fretboardRequest,
   isStaleBuild,
   measureBoxes,
+  measureRangeAt,
   positionAt,
   renamedParts,
   scoreRequest,
@@ -227,9 +228,10 @@ export function ScoreView(props: {
   /** Tracks silenced by a mute or by another track's solo. */
   muted: string[];
   onFretboard: (next: Fretboard) => void;
+  onMeasureSelect: (range: { start: number; end: number }) => void;
 }) {
   const { doc, notes, silenced, keyInUse, keyReady, audio, visible, following } = props;
-  const { onUserScroll, tracks, muted, onFretboard } = props;
+  const { onUserScroll, tracks, muted, onFretboard, onMeasureSelect } = props;
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const playhead = useRef<HTMLDivElement>(null);
@@ -390,6 +392,21 @@ export function ScoreView(props: {
     lastMeasure.current = -1;
   };
 
+  const selectMeasure = (e: React.MouseEvent) => {
+    const score = drawn.current;
+    const box = content.current?.getBoundingClientRect();
+    if (!score || !box) return;
+    const x = e.clientX - box.left;
+    const y = e.clientY - box.top;
+    const onDiagram = score.diagrams.some((d) => x >= d.x && x <= d.x + d.width && y >= d.y && y <= d.y + d.height);
+    const time =
+      timeAt(score.view, score.boxes, x, y) ?? (onDiagram ? timeAbove(score.view, score.boxes, x, y, score.reach) : null);
+    const range = time === null ? null : measureRangeAt(score.view, time);
+    if (!range) return;
+    e.preventDefault();
+    onMeasureSelect(range);
+  };
+
   const busy = state === "engraving";
   return (
     // Hidden by visibility, not display, so a score arriving meanwhile is
@@ -417,7 +434,7 @@ export function ScoreView(props: {
             : stale && hasScore
               ? "Out of date. Updating after your edits."
               : hasScore
-                ? "Click a measure to play from there."
+                ? "Click a measure to play; right-click to select it in the piano roll."
                 : notes.length > 0
                   ? "Finding the key first."
                   : ""}
@@ -425,7 +442,13 @@ export function ScoreView(props: {
             <span className="truncate text-faint">{tabText}</span>
           )}
         </span>
-        <ScoreOptions value={doc.fretboard} tracks={tracks} muted={muted} onChange={onFretboard} />
+        <ScoreOptions
+          value={doc.fretboard}
+          tracks={tracks}
+          labels={Object.fromEntries((doc.tracks ?? []).map((track) => [track.instrument, track.name]))}
+          muted={muted}
+          onChange={onFretboard}
+        />
         <Button
           disabled={busy || notes.length === 0}
           onClick={() => void engrave()}
@@ -476,6 +499,7 @@ export function ScoreView(props: {
               : "relative cursor-pointer"
           }
           onClick={seek}
+          onContextMenu={selectMeasure}
         >
           <div
             ref={playhead}

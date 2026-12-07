@@ -341,6 +341,7 @@ export class PianoRoll {
   private notes: RollNote[] = [];
   private hiddenInstruments = new Set<string>();
   private mutedInstruments = new Set<string>();
+  private outOfRangeNotes = new Set<string>();
   /** Instrument hovered in the instrument list; all others draw faded. */
   private highlightedInstrument: string | null = null;
   private playhead = 0;
@@ -481,6 +482,10 @@ export class PianoRoll {
   setEditState(active: string | null, selected: Set<string>) {
     this.activeInstrument = active;
     this.selectedNotes = selected;
+  }
+
+  setOutOfRangeNotes(noteIds: ReadonlySet<string>) {
+    this.outOfRangeNotes = new Set(noteIds);
   }
 
   /** Draw these notes in `color`, as the track they would move to, until cleared. */
@@ -1038,6 +1043,7 @@ export class PianoRoll {
         alpha = Math.min(alpha, 0.15);
       }
       const selected = original.id !== undefined && this.selectedNotes.has(original.id);
+      const outOfRange = original.id !== undefined && this.outOfRangeNotes.has(original.id);
       if (active !== null) {
         if (instrument !== active) alpha = Math.min(alpha, 0.12);
         else if (anySelected && !selected) alpha = Math.min(alpha, 0.45);
@@ -1052,6 +1058,12 @@ export class PianoRoll {
       ctx.beginPath();
       ctx.roundRect(x, y, w, tall, corner);
       ctx.fill();
+      if (outOfRange) {
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = "#ff6b6b";
+        ctx.lineWidth = selected ? 3 : 1.5;
+        ctx.stroke();
+      }
       if (selected) {
         ctx.globalAlpha = 1;
         ctx.strokeStyle = "#ffffff";

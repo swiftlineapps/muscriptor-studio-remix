@@ -1,7 +1,7 @@
 import xml.etree.ElementTree as ET
 
 from studio.engrave import measure_map
-from studio.tab import _pitch_of, add_tab_staff, find_part
+from studio.tab import Fretboard, _pitch_of, add_tab_staff, find_part
 
 NAMES = {0: ("C", 0), 2: ("D", 0), 4: ("E", 0), 5: ("F", 0), 7: ("G", 0), 9: ("A", 0), 11: ("B", 0)}
 
@@ -197,6 +197,47 @@ def test_find_part_by_track_name():
     root = two_voices()
     assert find_part(root, "acoustic_guitar") is root.find("part")
     assert find_part(root, "electric_guitar") is None
+
+
+def test_custom_track_display_name_can_select_ukulele_tab():
+    root = score([[note(60, 16, kind="whole")]], name="Concert Ukulele, Classical guitar")
+    assert find_part(root, "acoustic_guitar#custom-uke", "Concert Ukulele") is root.find("part")
+    assert add_tab_staff(
+        root, "acoustic_guitar#custom-uke", "ukulele", 0, fret_count=24, track_name="Concert Ukulele"
+    ) == {"moved": 0, "dropped": 0}
+    details = root.find("part/measure/attributes/staff-details")
+    assert details.findtext("staff-lines") == "4"
+    assert len(details.findall("staff-tuning")) == 4
+    assert Fretboard(tuning="ukulele", fret_count=24).fret_count == 24
+
+
+def test_tabbed_copy_uses_the_same_custom_part_as_tab_generation(tmp_path):
+    from studio.engrave import tabbed_copy
+
+    root = score([[note(60, 16, kind="whole")]], name="Concert Ukulele")
+    source = tmp_path / "custom.musicxml"
+    ET.ElementTree(root).write(source, encoding="utf-8")
+    out = tmp_path / "custom-tab.musicxml"
+
+    assert tabbed_copy(
+        source,
+        out,
+        Fretboard(tab="acoustic_guitar#custom-uke", tuning="ukulele", tab_name="Concert Ukulele"),
+    ) == 0
+    written = ET.parse(out).getroot()
+    assert written.findtext("part-list/score-part/part-name") == "Concert Ukulele"
+    assert written.findtext("part/measure/attributes/clef[@number='2']/sign") == "TAB"
+    assert len(written.findall("part/measure/attributes/staff-details/staff-tuning")) == 4
+
+
+def test_find_part_prefers_exact_track_name_for_shared_instrument_alias():
+    root = ET.fromstring(
+        '<score-partwise><part-list>'
+        '<score-part id="P1"><part-name>Classical Guitar, acoustic guitar</part-name></score-part>'
+        '<score-part id="P2"><part-name>Concert Ukulele</part-name></score-part>'
+        '</part-list><part id="P1"><measure/></part><part id="P2"><measure/></part></score-partwise>'
+    )
+    assert find_part(root, "acoustic_guitar#custom-uke", "Concert Ukulele") is root.find("part[@id='P2']")
 
 
 def test_tabbed_copy_names_the_part(tmp_path):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs MuScriptor Studio into this folder, on a Mac with Apple Silicon.
+# Installs MuScriptor Studio Remix into this folder, on a Mac with Apple Silicon.
 # Not tested yet: see the README.
 #   bash install.sh                  asks which models to download
 #   bash install.sh small tagger     downloads those
@@ -162,4 +162,4 @@ if [ $? -ne 0 ]; then
 fi
 
 echo
-echo "Done. Start MuScriptor Studio with: bash start-studio.sh"
+echo "Done. Start MuScriptor Studio Remix with: bash start-studio.sh"

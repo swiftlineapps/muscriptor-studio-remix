@@ -167,7 +167,7 @@ export function LibraryScreen() {
     <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-[26px] leading-tight font-semibold text-content">MuScriptor Studio</h1>
+          <h1 className="text-[26px] leading-tight font-semibold text-content">MuScriptor Studio Remix</h1>
           <p className="mt-1 text-[15px] text-muted">Turn a recording into notes you can edit, hear and export.</p>
         </div>
         <a

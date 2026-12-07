@@ -16,12 +16,15 @@ export function instrumentTargets(available: string[], from: string): string[] {
  * Give every note of `from` to `to`, as one undo step. Notes keep their ids,
  * pitches and times, so a track that already plays `to` takes them in.
  */
-export function changeInstrument(notes: ProjectNote[], from: string, to: string): Patch {
+export function changeInstrument(notes: ProjectNote[], from: string, to: string, targetTrackId?: string): Patch {
   if (from === to || !canChangeInstrument(from) || !canChangeInstrument(to)) return {};
   return {
     update: notes
       .filter((n) => n.instrument === from)
-      .map((before) => ({ before, after: { ...before, instrument: to } })),
+      .map((before) => ({
+        before,
+        after: { ...before, instrument: to, ...(targetTrackId ? { trackId: targetTrackId } : {}) },
+      })),
   };
 }
 

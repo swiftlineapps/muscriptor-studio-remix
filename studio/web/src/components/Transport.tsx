@@ -177,6 +177,7 @@ export function Transport(props: {
   detectedMeter: number | null;
   chosenMeter: number | null;
   onChooseMeter: (meter: number | null) => void;
+  onChooseTempo: (bpm: number) => void;
   analysis: Analysis | null;
   chosenKey: ChosenKey | null;
   onChooseKey: (key: ChosenKey | null) => void;
@@ -190,7 +191,14 @@ export function Transport(props: {
   /** Null while there is no score to show. */
   onView: ((view: ProjectView) => void) | null;
 }) {
-  const { audio, grid, detectedMeter, chosenMeter, onChooseMeter } = props;
+  const {
+    audio,
+    grid,
+    detectedMeter,
+    chosenMeter,
+    onChooseMeter,
+    onChooseTempo,
+  } = props;
   const {
     analysis,
     chosenKey,
@@ -207,8 +215,13 @@ export function Transport(props: {
   const [metronome, setMetronome] = useState(false);
   const [clickLevel, setClickLevel] = useState(0.5);
   const [mix, setMix] = useState(0.75);
+  const [tempoDraft, setTempoDraft] = useState(String(grid?.bpm ?? 120));
   const clock = useRef<HTMLSpanElement>(null);
   const total = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    setTempoDraft(String(grid?.bpm ?? 120));
+  }, [grid?.bpm]);
 
   useEffect(() => {
     let raf = 0;
@@ -226,6 +239,15 @@ export function Transport(props: {
   useEffect(() => audio.setMetronome(metronome), [audio, metronome]);
   useEffect(() => audio.setMetronomeLevel(clickLevel), [audio, clickLevel]);
   useEffect(() => audio.setMix(mix), [audio, mix]);
+
+  const commitTempo = () => {
+    const bpm = Number(tempoDraft);
+    if (Number.isFinite(bpm) && bpm >= 1 && bpm <= 1000) {
+      onChooseTempo(bpm);
+    } else {
+      setTempoDraft(String(grid?.bpm ?? 120));
+    }
+  };
 
   return (
     <div className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-3 py-1.5">
@@ -318,24 +340,42 @@ export function Transport(props: {
             />
           </div>
         )}
-        {grid && (
-          <div
-            className="flex items-center gap-1.5"
-            title="Sets the bars on the timeline, the metronome and the sheet music. Notes don't move."
-          >
-            <span className="text-[13px] text-muted">Meter</span>
-            <MeterMenu
-              detected={detectedMeter}
-              chosen={chosenMeter}
-              onChoose={onChooseMeter}
-            />
-          </div>
-        )}
-        {grid && (
-          <span className="tabular text-[13px] text-content">
-            {Math.round(grid.bpm)} BPM
-          </span>
-        )}
+        <div
+          className="flex items-center gap-1.5"
+          title="Sets the bars on the timeline, the metronome and the sheet music. Notes don't move."
+        >
+          <span className="text-[13px] text-muted">Meter</span>
+          <MeterMenu
+            detected={detectedMeter}
+            chosen={chosenMeter}
+            onChoose={onChooseMeter}
+          />
+        </div>
+        <label className="flex items-center gap-1.5 text-[13px] text-muted">
+          Tempo
+          <input
+            aria-label="Tempo in beats per minute"
+            title="Set the project tempo. Note positions do not move."
+            type="number"
+            min={1}
+            max={1000}
+            step={1}
+            value={tempoDraft}
+            onChange={(event) => setTempoDraft(event.target.value)}
+            onBlur={commitTempo}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.currentTarget.blur();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                setTempoDraft(String(grid?.bpm ?? 120));
+              }
+            }}
+            className="h-8 w-16 rounded-control border border-line bg-panel px-2 text-right tabular text-content"
+          />
+          BPM
+        </label>
         {(grid || analysis) && (
           <AnalysisDetails
             analysis={analysis}

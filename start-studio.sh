@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts MuScriptor Studio on a Mac and opens it in the default browser.
+# Starts MuScriptor Studio Remix on a Mac and opens it in the default browser.
 # Not tested yet: see the README.
 #   bash start-studio.sh          load no model yet: choose one in Studio
 #   bash start-studio.sh medium   load that model now: small, medium or large
@@ -23,7 +23,7 @@ esac
 . ./env.sh
 
 if curl -sf -o /dev/null --max-time 2 "${URL}studio/api/models"; then
-    echo "MuScriptor Studio is already running at ${URL}studio/"
+    echo "MuScriptor Studio Remix is already running at ${URL}studio/"
     open "${URL}studio/"
     exit 0
 fi
@@ -35,7 +35,7 @@ if curl -s -o /dev/null --max-time 2 "${URL}health"; then
     exit 1
 fi
 
-echo "Starting MuScriptor Studio"
+echo "Starting MuScriptor Studio Remix"
 echo "The browser opens when the server is ready."
 
 # Opens the browser once the server answers (up to about 5 minutes).

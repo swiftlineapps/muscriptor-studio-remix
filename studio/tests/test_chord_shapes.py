@@ -27,6 +27,12 @@ def test_ukulele_shapes(root, quality, expected):
     assert text(chord_shape(pitch_class(root), quality, None, "ukulele")) == expected
 
 
+def test_ukulele_diagrams_obey_a_configured_short_fretboard():
+    shape = chord_shape(pitch_class("C"), "", None, "ukulele", fret_count=4)
+    assert shape is not None
+    assert all(fret is None or fret <= 4 for fret in shape.frets)
+
+
 def test_a_capo_shifts_the_shape():
     assert text(chord_shape(pitch_class("D"), "", None, "guitar", capo=2)) == "x32010"
 

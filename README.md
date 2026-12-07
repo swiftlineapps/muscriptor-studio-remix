@@ -1,4 +1,4 @@
-# MuScriptor Studio (The Cranky Version)
+# MuScriptor Studio Remix
 
 Turn a recording into notes you can edit, hear and export. Drop in an audio file, and Studio writes out what each instrument plays, as MIDI, sheet music, guitar or ukulele tablature, and PDFs. It all runs on your own computer.
 
@@ -8,30 +8,83 @@ Turn a recording into notes you can edit, hear and export. Drop in an audio file
 |---|---|
 | ![The Score tab, with chord names and a playhead](media/ddimage41.jpg) | ![Editing one instrument's notes on the roll](media/ddimage42.jpg) |
 
-**Tested on Windows 10.** There is also an [install for Macs with Apple Silicon](#install-on-a-mac-not-tested), which **has not been tested**. Linux should work too, but that was not tested either.
+**Platform status:** Remix has been developed and tested on Windows. The original Studio provides an [Apple Silicon macOS installation](#install-on-a-mac-not-tested) and Linux is expected to work, but Remix has not been verified on those platforms. The screenshots above are inherited from upstream Studio and may not show the latest Remix controls.
 
-## How is this different from MuScriptor?
+## What Remix adds
 
-[MuScriptor](https://github.com/muscriptor/muscriptor) is the transcription engine, made by Kyutai and Mirelo. It listens to a recording and writes out the notes. Studio is an application built around that engine. The transcription itself is the same.
+Remix is an independent fork of [MuScriptor Studio by FartyPants](https://github.com/FartyPants/muscriptor-studio), built around the [MuScriptor transcription engine](https://github.com/muscriptor/muscriptor) by Kyutai and Mirelo. The AI transcription engine and model weights are unchanged. Remix focuses on editing, arranging and combining the resulting music locally.
 
-| | MuScriptor | MuScriptor Studio |
-|---|---|---|
-| Transcribe a recording to MIDI | Yes | Yes |
-| Piano roll while it transcribes | Yes | Yes |
-| Choose a model size | When starting it from the command line | On screen |
-| Edit notes, with undo | | Yes |
-| Change a track's instrument afterwards | | Yes |
-| Keep your songs in a library | | Yes |
-| Re-transcribe all or part of a song | | Yes |
-| Detect which instruments play | | Yes |
-| Key and chord names | | Yes |
-| Sheet music on screen, following playback | | Yes |
-| Guitar and ukulele tablature, with tunings and capo | Automatic, as PDF, from the command line | One chosen track, on screen and in PDF |
-| Chord diagrams | | Yes |
-| PDF and MusicXML with chord names | PDF and MusicXML from the command line | From the Export window |
-| Installs with one double-click | | Yes |
+| Capability | MuScriptor engine | Original Studio | Remix |
+|---|---|---|---|
+| Audio transcription and MIDI | Yes | Yes | Yes |
+| Project library, editable roll, undo, synced score | — | Yes | Yes |
+| Guitar/ukulele tabs and chord diagrams | Export tools | Yes | Yes |
+| Independent track volume and note velocity | — | — | Yes |
+| Move/copy selected notes between tracks | — | Limited | Yes |
+| Merge/split notes and octave/key transposition | — | Basic editing | Yes |
+| Range, polyphony and fingering validation | — | — | Yes |
+| Assisted voice separation | — | Solo splitting | Expanded |
+| Custom SF2 instruments and ukulele playback definition | — | — | Yes |
+| Native track transfer and score-only projects | — | — | Yes |
+| MusicXML/MXL import | — | — | Yes |
 
-## Install for newbs
+### Editing and arrangement
+
+- **Enable Edit mode first** in the piano roll. Select an instrument and click **Edit** before dragging, drawing a selection rectangle or right-clicking notes. Outside Edit mode the roll is used for navigation and playback.
+- Select individual notes, Shift-click to extend a selection, or drag a marquee. Right-click selected notes for editing commands.
+- Move or copy selected notes to an existing track, extract them into a new track, or drag the selection onto a destination track in the sidebar.
+- Adjust independent track volume, mute and solo; edit note velocity separately. Multiple tracks can use the same instrument.
+- Transpose selected notes by semitones or octaves (Shift+Up/Down), or transpose the entire song into another key without changing its rhythm. Unpitched percussion is excluded from pitch transposition.
+- Merge same-pitch fragments (Ctrl+J), split sustained notes at a snapped position or playhead, and preview cleanup of short, quiet or duplicated notes. Quantization can align selected onsets to the grid.
+- Set project tempo and meter, including for score-only projects. Changing the grid does not move existing note timestamps; setting BPM replaces a variable grid with a fixed one.
+- Undo/redo compound note edits and save projects automatically. Right-click a score measure to select its corresponding piano-roll region; direct individual-note editing in the score is not implemented.
+
+### Instrument validation and voice separation
+
+Use the instrument analysis controls to select out-of-range notes, excessive simultaneous notes or unplayable string chords. Configure pitch bounds and maximum polyphony per track, and preview octave folding before applying it.
+
+Split a combined track into independent melodic voices, upper/lower lines, likely melody and harmony, or parts constrained by polyphony and string/fret feasibility. Preview and audition the proposed tracks, assign names and instruments, and optionally retain a muted backup. Separation uses deterministic musical heuristics, not a new AI model; ambiguous assignments may require manual correction.
+
+### Custom instruments and ukulele
+
+Import a local `.sf2` SoundFont and choose a bank/program preset using the custom instrument controls. The existing SpessaSynth engine handles playback and offline rendering. Custom instrument names are retained in MusicXML; ordinary MIDI exports use a configurable General MIDI fallback.
+
+Ukulele has standard G4–C4–E4–A4 and low-G G3–C4–E4–A4 tunings, configurable fret count and pitch range, and four-string tablature. Without a dedicated SoundFont, playback uses nylon-string guitar as a fallback. Custom SoundFont files are stored in browser IndexedDB, not embedded in project or track files; reimport them when moving to another browser or computer. Use samples whose licences permit your intended use.
+
+### Combine recordings into a composition
+
+1. Record or hum each part separately using your preferred recorder, ideally against the same metronome and meter.
+2. Transcribe each recording in Studio and correct its notes in Edit mode.
+3. Create or open a master project. Use Track Transfer to import directly from saved Studio projects or portable `.mustrack` files. Export selected tracks or selected notes through the Export panel.
+4. Choose source parts, destination instruments/names, transposition and placement (original position, measure, cursor or composition end). Align to the destination beat grid or preserve source elapsed timing.
+5. Play, edit and export the combined arrangement.
+
+Native transfer preserves exact note data and relevant mixer/instrument metadata without a notation conversion. It does not contain original audio, model weights or SoundFont bytes. Integrated microphone recording and overdubbing are not part of Remix.
+
+### MuseScore interoperability and printing
+
+Import `.musicxml`, `.xml` or compressed `.mxl` into an existing project or create a score-only project without audio. Select parts, adjust instruments and transpose or align them on import. Native MuseScore files (`.mscz`/`.mscx`) should first be exported as MusicXML from MuseScore.
+
+Remix MusicXML exports include optional native metadata to restore exact editor data when the score content still matches. If another editor changes the score or strips that metadata, import falls back to standard MusicXML. This is not a lossless engraving round trip: tuplet spelling, enharmonic spelling and other notation-only details may change.
+
+Export the edited arrangement as MIDI, MusicXML, rendered audio or a paginated PDF ZIP with full score and individual parts. MuseScore provides engraving; A4 and Letter are supported. Advanced page layout controls are not implemented. Unplayable tablature notes may be omitted from the tab with a `tablature-warning.txt` in the PDF ZIP; they remain in standard notation.
+
+## Requirements
+
+| Component | Purpose |
+|---|---|
+| Windows installation scripts / uv / Python 3.13 | Standard isolated runtime; Python 3.14 was used during Remix development |
+| PyTorch and existing Python dependencies | Installed by the existing installer; no additional Remix Python package is documented |
+| NVIDIA GPU (optional) | Faster transcription; CPU mode is available |
+| Hugging Face account and accepted model terms | Required to download gated transcription models |
+| MuseScore 4 | Sheet music engraving and PDF/MusicXML export |
+| Modern browser | Local interface and MIDI synthesis |
+| Node.js and npm (developers only) | Rebuild/test the Studio frontend; Node 24 and npm 11 were used during development |
+| Custom SF2 SoundFont (optional) | Authentic custom instrument playback |
+
+The repository includes compiled Studio frontend assets. Ordinary users do not need Node.js, npm, pnpm, a separate MIDI synthesizer or a paid API. Initial installation and model/SoundFont downloads require internet access; processing is local after required assets are available.
+
+## Installation for beginners
 
 No programming knowledge needed. You'll click through four steps. Allow **10 to 30 minutes** and **about 7 GB of free disk space**, more if you choose the Large model.
 
@@ -41,9 +94,9 @@ The models are free for non-commercial use, but their makers ask you to accept t
 
 1. Create a free account at <https://huggingface.co/join> if you don't already have one, and log in.
 2. Open the page of each transcription model you want and accept its terms. It says "You need to agree to share your Hugging Face information to access this model": click the button below that text. If you're not sure which to get, use Medium:
-   - Medium (highly recommended): <https://huggingface.co/MuScriptor/muscriptor-medium> works fast and reliable on < 3GB GPU.
+   - Medium (highly recommended): <https://huggingface.co/MuScriptor/muscriptor-medium> recommended for most GPU-equipped computers.
    - Small, for computers without an NVIDIA graphics card: <https://huggingface.co/MuScriptor/muscriptor-small>
-   - Large, only with > 12 GB of graphics memory: <https://huggingface.co/MuScriptor/muscriptor-large> 
+   - Large, recommended for GPUs with at least 12 GB of graphics memory: <https://huggingface.co/MuScriptor/muscriptor-large> 
 3. Open <https://huggingface.co/settings/tokens> and click **Create new token**. Choose the type **Read**, give it any name, and click **Create token**.
 4. Click **Copy**, and keep that page open. You'll paste this token in Step 3.
 
@@ -51,22 +104,22 @@ Would rather not make a token? Do items 1 and 2 only, then follow [Download the 
 
 ### Step 2: Download Studio
 
-1. Open <https://github.com/FartyPants/muscriptor-studio>.
-2. Click the green **Code** button, then **Download ZIP**.
-3. Open your Downloads folder, right-click `muscriptor-studio-main.zip`, and choose **Extract All...**
+1. Open <https://github.com/swiftlineapps/muscriptor-studio-remix>.
+2. Select the `feature/advanced-score-editor` branch (if it is not already the default), click the green **Code** button, then **Download ZIP**.
+3. Open your Downloads folder, right-click `muscriptor-studio-remix-feature-advanced-score-editor.zip`, and choose **Extract All...**
 4. In the box that asks where to extract, it is best to use root of your drive, for example:
 
    ```
    C:\
    ```
 
-5. Click **Extract**. You now have the folder `C:\muscriptor-studio-main`.
+5. Click **Extract**. You now have the folder `C:\muscriptor-studio-remix-feature-advanced-score-editor`.
 
-Newb note: Use that folder, not your Desktop or Documents. Those are often synced to OneDrive, and the install is too large for that. A very long folder path also makes the install fail.
+Tip: Use that folder, not your Desktop or Documents. Those are often synced to OneDrive, and the install is too large for that. A very long folder path also makes the install fail.
 
 ### Step 3: Install
 
-1. Open `C:\muscriptor-studio-main` and double-click **install.bat**.
+1. Open `C:\muscriptor-studio-remix-feature-advanced-score-editor` and double-click **install.bat**.
 2. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**.
 3. A black window opens. It asks:
 
@@ -82,7 +135,7 @@ Newb note: Use that folder, not your Desktop or Documents. Those are often synce
    ```
 
    Right-click in the black window to paste the token from Step 1, then press **Enter**.
-5. Leave the window open while it downloads everything. You can do other things meanwhile. When it says `Done. Start MuScriptor Studio with start-studio.bat`, press any key to close it.
+5. Leave the window open while it downloads everything. You can do other things meanwhile. When it says `Done. Start MuScriptor Studio Remix with start-studio.bat`, press any key to close it.
 
 | Type this | Model | Download | Graphics memory (GPU) | Good for |
 |---|---|---|---|---|
@@ -104,7 +157,7 @@ Keep the black window open while you use Studio. Closing it stops Studio.
 You can skip the token and download the model files in your browser instead. You still need the free account and the accepted terms, so do items 1 and 2 of Step 1 and stay logged in to Hugging Face.
 
 1. Do Step 2 and Step 3. When Step 3 asks `Models to download`, type `tagger` and press **Enter**. It won't ask for a token, and it still installs everything else.
-2. Open `C:\muscriptor-studio-main\models`. For Medium or Small, right-click an empty space, choose **New**, then **Folder**, and name it `medium` or `small`. Large needs no new folder.
+2. Open `C:\muscriptor-studio-remix-feature-advanced-score-editor\models`. For Medium or Small, right-click an empty space, choose **New**, then **Folder**, and name it `medium` or `small`. Large needs no new folder.
 3. In the browser where you're logged in, click both links for your model. Then move the two files from your Downloads folder to the place shown:
 
    | Model | Download | Move it to |
@@ -123,9 +176,9 @@ If a link shows an error instead of downloading, you aren't logged in, or you ha
 
 **Nobody has run this on a Mac yet**, so expect rough edges. It needs a Mac with Apple Silicon (M1 or later). Intel Macs won't work.
 
-1. Do Step 1 above, to accept the licence and make a token. Or follow [Download the models without a token](#download-the-models-without-a-token): type `tagger` when asked which models you want, and use the folder you extract here in place of `C:\muscriptor-studio-main`.
-2. Open <https://github.com/FartyPants/muscriptor-studio>, click the green **Code** button, then **Download ZIP**. Your Mac extracts it into your Downloads folder, or double-click it. Move the folder `muscriptor-studio-main` somewhere that isn't synced to iCloud, such as your home folder.
-3. Open **Terminal**. Type `cd`, then a space, then drag the `muscriptor-studio-main` folder into the Terminal window, and press **Return**.
+1. Do Step 1 above, to accept the licence and make a token. Or follow [Download the models without a token](#download-the-models-without-a-token): type `tagger` when asked which models you want, and use the folder you extract here in place of `C:\muscriptor-studio-remix-feature-advanced-score-editor`.
+2. Open <https://github.com/swiftlineapps/muscriptor-studio-remix>, select the `feature/advanced-score-editor` branch, click the green **Code** button, then **Download ZIP**. Your Mac extracts it into your Downloads folder, or double-click it. Move the folder `muscriptor-studio-remix-feature-advanced-score-editor` somewhere that isn't synced to iCloud, such as your home folder.
+3. Open **Terminal**. Type `cd`, then a space, then drag the `muscriptor-studio-remix-feature-advanced-score-editor` folder into the Terminal window, and press **Return**.
 4. Install:
 
    ```bash
@@ -160,20 +213,20 @@ Most problems are fixed by running **install.bat** again: it skips what's alread
 ## Moving to another computer
 
 1. Do Step 2 on the new computer, then Step 3, and type `none` when it asks for models.
-2. Copy the `models` folder from the old computer into the new `C:\muscriptor-studio-main`, replacing what's there.
+2. Copy the `models` folder from the old computer into the new `C:\muscriptor-studio-remix-feature-advanced-score-editor`, replacing what's there.
 3. To bring your songs too, copy `studio\data` the same way.
 
 ## Updating
 
-Download the new ZIP as in Step 2, and extract it to a new folder. Copy `models` and `studio\data` into it from the old folder, and run install.bat there. Then you can delete the old folder.
+Download the new ZIP as in Step 2, and extract it to a new folder. Copy `models` and `studio\data` into it from the old folder, and run install.bat there. Verify the new installation and your projects before deleting the old folder. Custom SoundFonts may need to be reimported if the browser profile or local URL changes.
 
 ## Uninstalling
 
-Delete the folder. That removes everything: Studio, its Python, MuseScore, the models and your songs.
+Back up your songs first, then delete the folder. This removes the local application, bundled tools, models and projects. Browser-stored custom SoundFonts and settings may remain; clear site data separately if desired.
 
 ## Where things are kept
 
-Everything stays in this one folder. Nothing is added to the Windows app list or to Program Files.
+Most application files stay in this one folder. Imported custom SoundFonts are stored in the browser profile. Nothing is added to the Windows app list or to Program Files.
 
 | Folder | What's in it |
 |---|---|
@@ -195,7 +248,7 @@ The transcription models are [CC BY-NC 4.0](https://creativecommons.org/licenses
 Everything install.bat does, by hand. Open the folder in File Explorer, click the address bar, type `cmd` and press Enter. These commands are for Command Prompt, not PowerShell.
 
 ```bat
-git clone https://github.com/FartyPants/muscriptor-studio C:\MuScriptor
+git clone --branch feature/advanced-score-editor https://github.com/swiftlineapps/muscriptor-studio-remix C:\MuScriptor
 cd /d C:\MuScriptor
 call .\env.bat
 powershell -NoProfile -ExecutionPolicy Bypass -File install\uv.ps1
@@ -226,7 +279,7 @@ Then start it with **start-studio.bat**.
 Everything install.sh does, by hand, for a Mac with Apple Silicon. Nobody has run these on a Mac yet. Paste them into Terminal:
 
 ```bash
-git clone https://github.com/FartyPants/muscriptor-studio ~/MuScriptor
+git clone --branch feature/advanced-score-editor https://github.com/swiftlineapps/muscriptor-studio-remix ~/MuScriptor
 cd ~/MuScriptor
 source ./env.sh
 curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$PWD/.tools/uv" sh
@@ -262,7 +315,37 @@ On either system, you can download the files from each model's *Files and versio
 | Large | `config.json` | `models\config.json` |
 | [Instrument detection](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593) | `model.safetensors`, `config.json`, `preprocessor_config.json` | `models\tagger\` |
 
-The soundfonts and the beat tracker download into `models\` the first time they're needed. After changing the web code, run `npm run build` in `studio\web` and commit `studio\web_dist`, because the repository ships the built pages.
+The soundfonts and the beat tracker download into `models\` the first time they're needed. 
+### Building and testing Remix
+
+From the repository root, with Node.js and npm installed:
+
+```sh
+npm --prefix studio/web ci
+npm --prefix studio/web test
+npm --prefix studio/web run build
+```
+
+On Windows, run backend tests with:
+
+```bat
+.venv\Scripts\python.exe -m pytest studio/tests -q
+```
+
+On macOS/Linux, use `.venv/bin/python -m pytest studio/tests -q`.
+
+The Studio build runs TypeScript checking and Vite, generating `studio/web_dist`. Commit the regenerated assets with source changes; do not edit generated bundles manually. The separate root `web/` frontend belongs to the upstream engine and uses a different build workflow. pnpm is not required for Remix Studio development.
+
+If Windows npm scripts encounter MSYS2 `uname` errors, check `where uname` and `where sh`; unrelated Unix toolchains on PATH can interfere with native dependency installation. Use a clean development shell rather than removing system tools permanently. Review npm audit findings before changing locked dependency versions.
+
+### Current verification and limitations
+
+The latest development report records 310 passing frontend tests, 340 passing backend tests and a successful production build. These are reported development results, not independent cross-platform certification. Browser-level track import/voice separation tests and separated-score export integration coverage remain outstanding. The ukulele tab part-lookup fix has regression tests, but actual MuseScore engraving was not exercised in that test environment. The report also notes unresolved MusicXML semantic/placement gaps; complex scores should be checked after import. An npm audit finding was reported during initial dependency installation and its resolution has not been verified.
+
+### Credits
+
+Remix extends the original [MuScriptor Studio](https://github.com/FartyPants/muscriptor-studio). The transcription engine is [MuScriptor](https://github.com/muscriptor/muscriptor) by Kyutai and Mirelo. Existing upstream documentation and citation follow below. The code licence and model licences remain distinct; the transcription weights are non-commercial only.
+
 
 ---
 

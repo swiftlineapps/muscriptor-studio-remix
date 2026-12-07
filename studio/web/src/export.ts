@@ -6,6 +6,14 @@ export type ExportNote = {
   pitch: number;
   start: number;
   end: number;
+  /** Track CC7 volume (0–127); absent uses the full-volume default. */
+  volume?: number;
+  /** Note attack strength (1–127); absent uses the existing default. */
+  velocity?: number;
+  /** Display name to retain in MIDI and MusicXML for a manual playback track. */
+  track_name?: string;
+  /** Configured zero-indexed General MIDI fallback program. */
+  midi_program?: number;
 };
 
 /** The user's corrections to the detected grid; null keeps what was detected. */

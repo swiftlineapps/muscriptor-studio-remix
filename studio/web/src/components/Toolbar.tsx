@@ -1,4 +1,4 @@
-import { Check, CircleHelp, Magnet, Maximize2, Minus, Music2, Pencil, Plus, Redo2, RotateCcw, SlidersHorizontal, Split, Trash2, Undo2, X } from "lucide-react";
+import { Activity, ArrowUpDown, Check, CircleHelp, Magnet, Maximize2, Minus, Music2, Pencil, Plus, Redo2, RotateCcw, SlidersHorizontal, Split, Trash2, Undo2, WandSparkles, X } from "lucide-react";
 import type { ReactNode } from "react";
 import type { NoteStore } from "../editor/noteStore";
 import type { RollEditor } from "../editor/rollEditor";
@@ -16,14 +16,16 @@ const DISPLAY: { key: DisplaySwitch; label: string; hint: string }[] = [
 ];
 
 const SHORTCUTS: [string, string][] = [
-  ["Click, Shift+click", "Select notes"],
+  ["Click, Shift+click, right-click", "Select notes; right-click opens commands"],
   ["Drag empty space", "Select an area"],
   ["Drag a note", "Move it"],
   ["Drag a note's edge", "Change its length"],
   ["Double-click", "Add a note"],
   ["Delete", "Delete selected notes"],
   ["Arrow keys", "Move by a grid step or a semitone"],
+  ["Shift+Up/Down", "Move by an octave"],
   ["Ctrl+Z, Ctrl+Y", "Undo, redo"],
+  ["Ctrl+J", "Merge selected notes"],
   ["Ctrl+C, Ctrl+V", "Copy, paste at the playhead"],
   ["Alt while dragging", "Ignore snap"],
   ["Space", "Play or pause"],
@@ -43,15 +45,27 @@ export function EditControls(props: {
   onScaleLock: (on: boolean) => void;
   onSplit: () => void;
   onFinishSplit: () => void;
+  onTransposeSong: () => void;
+  onInstrumentRanges: () => void;
+  onAssistedCleanup: () => void;
 }) {
   const { editing, snap, snapAvailable, scaleLock, scaleAvailable, editor, store } = props;
-  const { onEditing, onSnap, onScaleLock, onSplit, onFinishSplit } = props;
+  const { onEditing, onSnap, onScaleLock, onSplit, onFinishSplit, onTransposeSong, onInstrumentRanges, onAssistedCleanup } = props;
   return (
     <>
       <Toggle pressed={editing} onClick={() => onEditing(!editing)}>
         <Pencil size={14} />
         Edit notes
       </Toggle>
+      {!editing && (
+        <span
+          role="status"
+          title="Canvas clicks and drags seek playback while note editing is off."
+          className="max-w-64 truncate px-1 text-xs text-muted"
+        >
+          Editing is off. Turn on Edit notes to select, drag, or right-click notes.
+        </span>
+      )}
       {editing && editor?.splitting && (
         <>
           <span aria-hidden="true" className="mx-1 h-5 w-px bg-line" />
@@ -113,6 +127,18 @@ export function EditControls(props: {
           >
             <Split size={15} />
             Split track
+          </Button>
+          <Button className="ml-1" onClick={onTransposeSong}>
+            <ArrowUpDown size={15} />
+            Transpose song
+          </Button>
+          <Button onClick={onInstrumentRanges}>
+            <Activity size={15} />
+            Ranges
+          </Button>
+          <Button onClick={onAssistedCleanup}>
+            <WandSparkles size={15} />
+            Clean up
           </Button>
           <span role="status" aria-label="Selection" className="tabular ml-2 text-xs text-muted">
             {editor?.status || "Click a note to select it. Double-click to add one."}

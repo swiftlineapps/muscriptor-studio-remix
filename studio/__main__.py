@@ -1,4 +1,4 @@
-"""Run MuScriptor Studio: `python -m studio`."""
+"""Run MuScriptor Studio Remix: `python -m studio`."""
 
 from __future__ import annotations
 

@@ -1,4 +1,5 @@
-import { ArrowLeft, Check, ChevronDown, CloudOff, Download, LoaderCircle, Plus, RefreshCw, ScanLine } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, CloudOff, Download, FileText, LoaderCircle, Plus, RefreshCw, ScanLine } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import type { SaveState } from "../editor/autosave";
 import { Button, Popover } from "./ui";
 
@@ -32,12 +33,32 @@ export function TopBar(props: {
   title: string;
   model: string | null;
   saveState: SaveState | null;
+  onImportTracks: (() => void) | null;
+  onImport: (() => void) | null;
   onExport: (() => void) | null;
+  onRename?: ((name: string) => boolean) | null;
   /** Null hides the menu, for a project with nothing transcribed yet. */
   onRetranscribe: ((scope: "all" | "range") => void) | null;
   hasRange: boolean;
 }) {
-  const { title, model, saveState, onExport, onRetranscribe, hasRange } = props;
+  const { title, model, saveState, onImportTracks, onImport, onExport, onRename, onRetranscribe, hasRange } = props;
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState(title);
+  const cancelRename = useRef(false);
+  const titleInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!renaming) setDraft(title);
+    else {
+      titleInput.current?.focus();
+      titleInput.current?.select();
+    }
+  }, [renaming, title]);
+
+  const commitRename = (value: string) => {
+    setRenaming(false);
+    if (value.trim()) onRename?.(value);
+  };
   return (
     <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-3">
       <a
@@ -48,10 +69,53 @@ export function TopBar(props: {
       >
         <ArrowLeft size={17} />
       </a>
-      <h1 className="min-w-0 truncate text-[15px] font-semibold text-content">{title}</h1>
+      <h1 className="min-w-0 truncate text-[15px] font-semibold text-content">
+        {renaming ? (
+          <input
+            ref={titleInput}
+            aria-label="Project name"
+            maxLength={160}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={(event) => {
+              if (cancelRename.current) {
+                cancelRename.current = false;
+                return;
+              }
+              commitRename(event.currentTarget.value);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.currentTarget.blur();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancelRename.current = true;
+                setRenaming(false);
+              }
+            }}
+            className="w-full min-w-32 rounded border border-line-strong bg-canvas px-1.5 py-0.5 text-[15px] font-semibold text-content outline-none focus:border-accent"
+          />
+        ) : onRename ? (
+          <button
+            type="button"
+            aria-label={`Rename project: ${title}`}
+            title="Click to rename project"
+            onClick={() => {
+              setDraft(title);
+              setRenaming(true);
+            }}
+            className="max-w-full truncate rounded-sm text-left hover:text-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            {title}
+          </button>
+        ) : title}
+      </h1>
       {model && <span className="shrink-0 text-xs text-muted first-letter:uppercase">{model} model</span>}
       <div className="ml-auto flex shrink-0 items-center gap-2">
         {saveState && <SaveBadge state={saveState} />}
+        {onImportTracks && <Button onClick={onImportTracks}><FileText size={14} />Import tracks</Button>}
+        {onImport && <Button onClick={onImport}>MusicXML</Button>}
         <a
           href="#/new"
           className="inline-flex h-8 items-center gap-1.5 rounded-control px-2.5 text-[13px] font-medium text-muted hover:bg-raised hover:text-content"

@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from studio.fretboard import TUNINGS, Fret, fret_groups, refret_group
+from studio.fretboard import MAX_FRET, TUNINGS, Fret, fret_groups, refret_group
 from studio.tracks import track_title
 
 STEPS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -30,9 +30,11 @@ LAYOUT_ATTRIBUTES = ("default-x", "default-y", "relative-x", "relative-y", "dyna
 class Fretboard(BaseModel):
     """The project's choice of tuning, capo, tab track and chord diagrams."""
 
-    tuning: Literal["guitar", "drop_d", "ukulele", "ukulele_low_g"] = "guitar"
+    tuning: Literal["guitar", "drop_d", "bass", "ukulele", "ukulele_low_g"] = "guitar"
     capo: int = Field(default=0, ge=0, le=7)
+    fret_count: int = Field(default=15, ge=4, le=36)
     tab: str | None = None
+    tab_name: str | None = None
     diagrams: bool = False
 
 
@@ -48,15 +50,29 @@ def _is_drum_part(part: ET.Element) -> bool:
     return part.find(".//unpitched") is not None
 
 
-def find_part(root: ET.Element, instrument: str) -> ET.Element | None:
-    """The pitched part MuseScore named after `instrument`, e.g. "Classical Guitar, acoustic guitar"."""
-    wanted = track_title(instrument).lower()
+def find_part(root: ET.Element, instrument: str, track_name: str | None = None) -> ET.Element | None:
+    """Find a part by its exact track name before falling back to its instrument alias."""
+    wanted = {track_title(instrument).lower()}
     names = {sp.get("id"): sp.findtext("part-name") or "" for sp in root.iter("score-part")}
-    for part in root.findall("part"):
-        track = names.get(part.get("id"), "").rsplit(", ", 1)[-1].strip().lower()
-        if track == wanted and not _is_drum_part(part):
-            return part
-    return None
+    parts = root.findall("part")
+
+    def part_names(part: ET.Element) -> set[str]:
+        name = names.get(part.get("id"), "").strip().casefold()
+        return {name, *(segment.strip() for segment in name.split(", "))}
+
+    if track_name:
+        exact = track_name.strip().casefold()
+        named = [
+            part for part in parts
+            if exact in part_names(part) and not _is_drum_part(part)
+        ]
+        if len(named) == 1:
+            return named[0]
+    matches = [
+        part for part in parts
+        if wanted & part_names(part) and not _is_drum_part(part)
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _set_staff(note: ET.Element, number: int) -> None:
@@ -203,9 +219,16 @@ def _hand_lead_to(lead: ET.Element, first: ET.Element) -> None:
         notations.extend(copy.deepcopy(t) for t in tuplets)
 
 
-def add_tab_staff(root: ET.Element, instrument: str, tuning: str, capo: int) -> dict[str, Any] | None:
+def add_tab_staff(
+    root: ET.Element,
+    instrument: str,
+    tuning: str,
+    capo: int,
+    fret_count: int = MAX_FRET,
+    track_name: str | None = None,
+) -> dict[str, Any] | None:
     """Give `instrument`'s part a tab staff. None when no one-staff pitched part plays it."""
-    part = find_part(root, instrument)
+    part = find_part(root, instrument, track_name)
     if part is None:
         return None
     measures = part.findall("measure")
@@ -231,7 +254,9 @@ def add_tab_staff(root: ET.Element, instrument: str, tuning: str, capo: int) -> 
                 (tied if _is_continuation(note) else new)[onset].append((note, written + shift))
 
     order = sorted(new)
-    result = fret_groups([[pitch for _, pitch in new[key]] for key in order], tuning, capo)
+    result = fret_groups(
+        [[pitch for _, pitch in new[key]] for key in order], tuning, capo, fret_count
+    )
     chosen = dict(zip(order, result.groups))
 
     # In time order, so each tie finds where its note started and a new chord
@@ -260,7 +285,7 @@ def add_tab_staff(root: ET.Element, instrument: str, tuning: str, capo: int) -> 
         frets = chosen.get(key, [])
         if any(f.string in blocked for f in frets):
             before = frets
-            frets = refret_group(frets, tuning, capo, blocked, near)
+            frets = refret_group(frets, tuning, capo, blocked, near, fret_count)
             for old, fresh in zip(before, frets):
                 if old.string is not None and fresh.string is None:
                     result.dropped += 1
