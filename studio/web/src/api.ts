@@ -3,6 +3,8 @@ import { ProjectGoneError } from "./editor/autosave";
 import { errorDetail } from "./export";
 import { readEvents } from "./sse";
 import type { BeatGrid, ChordSpan } from "./pianoroll";
+import type { NativeTrackFile } from "./editor/trackFile";
+import { loadSoundFont, saveSoundFontBytes } from "./soundfonts";
 
 export type ModelSize = "large" | "medium" | "small";
 
@@ -273,11 +275,25 @@ export const api = {
   chooseModel: (size: ModelSize) =>
     fetch("/studio/api/model", send({ size }, "POST")).then(json<{ active: ModelSize }>),
 
-  createProject(file: File, model: ModelSize) {
+  createProject(file: File, model: ModelSize, name: string) {
     const form = new FormData();
     form.append("file", file, file.name);
     form.append("model", model);
+    form.append("name", name);
     return fetch("/studio/api/projects", { method: "POST", body: form }).then(json<ProjectDoc>);
+  },
+
+  createTrackProject(trackFile: NativeTrackFile, name: string) {
+    return fetch(
+      "/studio/api/projects/from-mustrack",
+      send({ track_file: trackFile, name }, "POST"),
+    ).then(json<ProjectDoc>);
+  },
+
+  importProjectArchive(file: File) {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return fetch("/studio/api/projects/import", { method: "POST", body: form }).then(json<ProjectDoc>);
   },
 
   createScoreOnlyProject: (name: string) =>
@@ -318,6 +334,32 @@ export const api = {
       .then((r) => r.beat_grid),
 
   projects: () => fetch("/studio/api/projects").then(json<ProjectSummary[]>),
+
+  copyProject: (id: string) =>
+    fetch(`/studio/api/projects/${id}/copy`, { method: "POST" }).then(json<ProjectDoc>),
+
+  async exportProject(doc: ProjectDoc) {
+    const form = new FormData();
+    for (const font of doc.soundfonts ?? []) {
+      const suffix = font.name.toLowerCase().endsWith(".sf3") ? ".sf3" : ".sf2";
+      try {
+        const file = new File([await loadSoundFont(font.id)], `${font.id}${suffix}`);
+        form.append("soundfonts", file, file.name);
+      } catch {
+        // An imported project may already have the SoundFont bytes on the server.
+      }
+    }
+    return fetch(`/studio/api/projects/${doc.id}/export`, { method: "POST", body: form }).then(blob);
+  },
+
+  async restoreProjectSoundFonts(doc: ProjectDoc) {
+    await Promise.all((doc.soundfonts ?? []).map(async (font) => {
+      const response = await fetch(`/studio/api/projects/${doc.id}/soundfonts/${font.id}`);
+      if (response.status === 404) return;
+      if (!response.ok) throw new Error(await errorDetail(response));
+      await saveSoundFontBytes(font.id, font.name, await response.arrayBuffer());
+    }));
+  },
 
   /** Note that a project was opened, for the Library's order. */
   markOpened: (id: string) => fetch(`/studio/api/projects/${id}/opened`, { method: "POST" }),

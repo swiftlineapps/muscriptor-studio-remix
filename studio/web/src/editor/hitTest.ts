@@ -83,6 +83,25 @@ export function hitTest(
   return { noteId: found.id, zone: "body" };
 }
 
+/** Notes drawn under a point, including notes hidden behind a stacked note. */
+export function notesAt(
+  x: number,
+  y: number,
+  index: NoteIndex,
+  view: RollView,
+  instrument: string | null,
+): RollRect[] {
+  const pitch = pitchAtY(y, view);
+  const time = timeAtX(x, view);
+  return [...index.inRange(time, time)].filter(
+    (note) =>
+      note.pitch === pitch &&
+      (instrument === null || note.instrument === instrument) &&
+      note.start <= time &&
+      note.end >= time,
+  );
+}
+
 /** Ids of notes touching a rectangle given in time and pitch. */
 export function notesInBox(
   box: { fromTime: number; toTime: number; lowPitch: number; highPitch: number },

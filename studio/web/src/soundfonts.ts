@@ -54,10 +54,14 @@ async function transaction<T>(
 export async function saveSoundFont(file: File): Promise<{ id: string; name: string }> {
   const id = crypto.randomUUID();
   const bytes = await file.arrayBuffer();
-  await transaction("readwrite", (store) =>
-    store.put({ id, name: file.name, bytes } satisfies StoredSoundFont),
-  );
+  await saveSoundFontBytes(id, file.name, bytes);
   return { id, name: file.name };
+}
+
+export async function saveSoundFontBytes(id: string, name: string, bytes: ArrayBuffer): Promise<void> {
+  await transaction("readwrite", (store) =>
+    store.put({ id, name, bytes: bytes.slice(0) } satisfies StoredSoundFont),
+  );
 }
 
 export async function loadSoundFont(id: string): Promise<ArrayBuffer> {

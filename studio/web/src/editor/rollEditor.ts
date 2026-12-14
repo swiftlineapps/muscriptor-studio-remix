@@ -14,7 +14,16 @@ import {
   resizeNotes,
   updatePatch,
 } from "./gestures";
-import { hitTest, NoteIndex, notesInBox, pitchAtY, timeAtX, type NoteZone, type RollView } from "./hitTest";
+import {
+  hitTest,
+  NoteIndex,
+  notesAt as notesAtPosition,
+  notesInBox,
+  pitchAtY,
+  timeAtX,
+  type NoteZone,
+  type RollView,
+} from "./hitTest";
 import { canChangeInstrument } from "./changeInstrument";
 import type { NoteStore, Patch } from "./noteStore";
 import { splitPatch } from "./splitTrack";
@@ -249,6 +258,12 @@ export class RollEditor {
     if (!this.selected.has(hit.noteId)) this.selected = new Set([hit.noteId]);
     this.pushState();
     return this.store.get(hit.noteId) ?? null;
+  }
+
+  notesAt(x: number, y: number): ProjectNote[] {
+    return notesAtPosition(x, y, this.index, this.view(), null).flatMap(
+      (note) => this.store.get(note.id) ?? [],
+    );
   }
 
   selectTrack() {

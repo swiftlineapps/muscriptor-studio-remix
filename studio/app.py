@@ -56,6 +56,7 @@ from studio.projects import (
     ProjectAudioMissingError,
     ProjectInUseError,
     ProjectNotFoundError,
+    ProjectSoundFontMissingError,
     ProjectStore,
 )
 
@@ -140,6 +141,11 @@ class ModelChoice(BaseModel):
 
 class ScoreOnlyProjectRequest(BaseModel):
     name: str = Field(default="Untitled score", max_length=160)
+
+
+class NativeTrackProjectRequest(BaseModel):
+    name: str = Field(default="Imported tracks", max_length=160)
+    track_file: dict[str, Any]
 
 
 class Onsets(BaseModel):
@@ -426,6 +432,28 @@ def _usable_native_track_payload(value: Any) -> bool:
         if isinstance(item, dict) and isinstance(item.get("id"), str)
     }
     if len(custom_ids) != len(custom) or len(soundfont_ids) != len(soundfonts):
+        return False
+    tempo_bpm = source.get("tempo_bpm")
+    meter = source.get("meter")
+    if tempo_bpm is not None and (
+        not isinstance(tempo_bpm, (int, float))
+        or not math.isfinite(tempo_bpm)
+        or tempo_bpm <= 0
+    ):
+        return False
+    if meter is not None and (
+        not isinstance(meter, (int, float))
+        or not math.isfinite(meter)
+        or meter <= 0
+    ):
+        return False
+    key = source.get("key")
+    if key is not None and (
+        not isinstance(key, dict)
+        or not isinstance(key.get("tonic"), int)
+        or not 0 <= key["tonic"] <= 11
+        or key.get("mode") not in {"major", "minor"}
+    ):
         return False
     for instrument in custom:
         if (
@@ -915,9 +943,10 @@ def create_studio_app(
     async def create_project(
         file: Annotated[UploadFile, File()],
         model: Annotated[str | None, Form()] = None,
+        name: Annotated[str | None, Form()] = None,
     ):
-        name = file.filename or "audio"
-        return await asyncio.to_thread(store.create, name, file.file, model=model)
+        filename = file.filename or "audio"
+        return await asyncio.to_thread(store.create, filename, file.file, name=name, model=model)
 
     @api.post("/projects/score-only")
     async def create_score_only_project(body: ScoreOnlyProjectRequest):
@@ -1035,9 +1064,59 @@ def create_studio_app(
         }
         return await asyncio.to_thread(store.create_score_only, name, **project_fields)
 
+    @api.post("/projects/from-mustrack")
+    async def create_project_from_mustrack(body: NativeTrackProjectRequest):
+        native = body.track_file
+        if not _usable_native_track_payload(native):
+            raise HTTPException(status_code=400, detail="This is not a supported MuScriptor track file.")
+        source = native["source"]
+        tracks = native["tracks"]
+        notes = native["notes"]
+        grid = source.get("beat_grid")
+        if grid is None and isinstance(source.get("tempo_bpm"), (int, float)):
+            grid = {
+                "bpm": source["tempo_bpm"],
+                "beats_per_bar": source.get("meter") or 4,
+                "first_downbeat": 0.0,
+                "onset_delay": 0.0,
+                "steady": True,
+                "beats": None,
+            }
+        fields = {
+            "notes": notes,
+            "tracks": tracks,
+            "beat_grid": grid,
+            "meter": source.get("meter"),
+            "key": source.get("key"),
+            "tempo_map": source.get("tempo_map") or [],
+            "time_signatures": source.get("time_signatures") or [],
+            "key_signatures": source.get("key_signatures") or [],
+            "customInstruments": native["customInstruments"],
+            "soundfonts": native["soundfonts"],
+            "duration": max((note["end"] for note in notes), default=0.0),
+        }
+        return await asyncio.to_thread(store.create_score_only, body.name, **fields)
+
     @api.get("/projects")
     async def list_projects():
         return await asyncio.to_thread(store.list)
+
+    @api.post("/projects/import")
+    async def import_project(file: Annotated[UploadFile, File()]):
+        try:
+            return await asyncio.to_thread(store.import_archive, file.file)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @api.get("/projects/{project_id}/soundfonts/{soundfont_id}")
+    async def project_soundfont(project_id: str, soundfont_id: str):
+        try:
+            path = await asyncio.to_thread(store.soundfont_path, project_id, soundfont_id)
+        except ProjectSoundFontMissingError as e:
+            raise HTTPException(status_code=404, detail="no packaged SoundFont for this project") from e
+        except ProjectNotFoundError as e:
+            raise HTTPException(status_code=404, detail="no such project") from e
+        return FileResponse(path, media_type="application/octet-stream", filename=path.name)
 
     @api.get("/projects/{project_id}")
     async def get_project(project_id: str):
@@ -1070,6 +1149,40 @@ def create_studio_app(
         except ProjectInUseError as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
         return Response(status_code=204)
+
+    @api.post("/projects/{project_id}/copy")
+    async def copy_project(project_id: str):
+        try:
+            return await asyncio.to_thread(store.copy, project_id)
+        except ProjectNotFoundError as e:
+            raise HTTPException(status_code=404, detail="no such project") from e
+
+    @api.post("/projects/{project_id}/export")
+    async def export_project(
+        project_id: str,
+        soundfonts: Annotated[list[UploadFile] | None, File()] = None,
+    ):
+        assets: dict[str, tuple[str, bytes]] = {}
+        for upload in soundfonts or []:
+            filename = upload.filename or ""
+            match = re.fullmatch(
+                r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.sf[23])",
+                filename,
+            )
+            if not match or match[1] in assets:
+                raise HTTPException(status_code=400, detail="Invalid or duplicate SoundFont export asset.")
+            assets[match[1]] = (match[2], await upload.read())
+        try:
+            data = await asyncio.to_thread(store.export_archive, project_id, assets)
+        except ProjectNotFoundError as e:
+            raise HTTPException(status_code=404, detail="no such project") from e
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{project_id}.muscrmxprj"'},
+        )
 
     @api.get("/projects/{project_id}/audio")
     async def project_audio(project_id: str):

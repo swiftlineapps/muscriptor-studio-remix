@@ -2,6 +2,7 @@ import io
 import json
 import os
 import time
+import zipfile
 
 import numpy as np
 import pytest
@@ -59,6 +60,72 @@ def test_round_trip_keeps_exact_values(client):
     assert back["beat_grid"] == GRID
     assert back["status"] == "completed"
     assert back["updated"] >= doc["updated"]
+
+
+def test_audio_creation_accepts_a_project_name(client):
+    response = client.post(
+        "/studio/api/projects",
+        files={"file": ("source.mp3", b"audio")},
+        data={"name": "Arrangement", "model": "medium"},
+    )
+    assert response.status_code == 200
+    assert response.json()["name"] == "Arrangement"
+
+
+def test_copy_and_project_archive_routes(client):
+    original = create(client, name="song.mp3", body=b"audio")
+    font_id = "a" * 8 + "-" + "b" * 4 + "-" + "c" * 4 + "-" + "d" * 4 + "-" + "e" * 12
+    original["soundfonts"] = [{"id": font_id, "name": "bank.sf2", "bankOffset": 1}]
+    assert client.put(f"/studio/api/projects/{original['id']}", json=original).status_code == 200
+    copied = client.post(f"/studio/api/projects/{original['id']}/copy")
+    assert copied.status_code == 200
+    assert copied.json()["name"] == "Copy of song"
+    assert client.get(f"/studio/api/projects/{copied.json()['id']}/audio").content == b"audio"
+
+    exported = client.post(
+        f"/studio/api/projects/{original['id']}/export",
+        files={"soundfonts": (f"{font_id}.sf2", b"font-bytes", "application/octet-stream")},
+    )
+    assert exported.status_code == 200
+    imported = client.post(
+        "/studio/api/projects/import",
+        files={"file": ("song.muscrmxprj", exported.content, "application/zip")},
+    )
+    assert imported.status_code == 200
+    assert imported.json()["id"] != original["id"]
+    assert client.get(f"/studio/api/projects/{imported.json()['id']}/audio").content == b"audio"
+    soundfont = client.get(
+        f"/studio/api/projects/{imported.json()['id']}/soundfonts/{font_id}"
+    )
+    assert soundfont.status_code == 200
+    assert soundfont.content == b"font-bytes"
+
+
+def test_mustrack_import_creates_a_named_project(client):
+    native = {
+        "format": "muscriptor-track",
+        "version": 1,
+        "source": {"tempo_bpm": 120, "beat_grid": None, "meter": 4, "key": None},
+        "tracks": [{"id": "track-1", "name": "Lead", "instrument": "violin", "volume": 90}],
+        "notes": [{
+            "id": "note-1",
+            "trackId": "track-1",
+            "instrument": "violin",
+            "pitch": 64,
+            "start": 0.0,
+            "end": 0.5,
+        }],
+        "customInstruments": [],
+        "soundfonts": [],
+    }
+    response = client.post(
+        "/studio/api/projects/from-mustrack",
+        json={"name": "Imported arrangement", "track_file": native},
+    )
+    assert response.status_code == 200
+    assert response.json()["name"] == "Imported arrangement"
+    assert response.json()["tracks"] == native["tracks"]
+    assert response.json()["notes"] == native["notes"]
 
 
 def test_score_only_projects_persist_without_source_audio(client):
@@ -174,7 +241,8 @@ def test_failed_write_keeps_the_saved_project(store, monkeypatch):
     monkeypatch.undo()
     assert store.get(doc["id"])["notes"] == NOTES
     folder = store.root / doc["id"]
-    assert sorted(p.name for p in folder.iterdir()) == ["audio.wav", "project.json"]
+    assert sorted(p.name for p in folder.iterdir()) == ["audio.wav", "history", "project.json"]
+    assert len(list((folder / "history").glob("*.json"))) == 1
 
 
 def test_a_truncated_temp_file_is_ignored(store):
@@ -203,6 +271,58 @@ def test_lists_nothing_when_empty(client):
 def test_unknown_id_raises(store):
     with pytest.raises(ProjectNotFoundError):
         store.get("f" * 32)
+
+
+def test_copy_preserves_project_files_and_saved_history(store):
+    source = store.create("song.wav", io.BytesIO(b"audio"))
+    source_dir = store.root / source["id"]
+    (source_dir / "score.musicxml").write_text("<score/>", encoding="utf-8")
+    (source_dir / "assets" / "soundfonts").mkdir(parents=True)
+    font_id = "a" * 8 + "-" + "b" * 4 + "-" + "c" * 4 + "-" + "d" * 4 + "-" + "e" * 12
+    (source_dir / "assets" / "soundfonts" / f"{font_id}.sf2").write_bytes(b"font")
+    saved = store.put(source["id"], {**source, "notes": NOTES})
+
+    copied = store.copy(source["id"])
+    copied_dir = store.root / copied["id"]
+
+    assert copied["name"] == "Copy of song"
+    assert copied["id"] != source["id"]
+    assert store.get(copied["id"])["notes"] == NOTES
+    assert (copied_dir / "audio.wav").read_bytes() == b"audio"
+    assert (copied_dir / "score.musicxml").read_text(encoding="utf-8") == "<score/>"
+    revisions = list((copied_dir / "history").glob("*.json"))
+    assert len(revisions) == 2
+    assert all(json.loads(revision.read_text(encoding="utf-8"))["id"] == copied["id"] for revision in revisions)
+    assert saved["id"] == source["id"]
+
+
+def test_project_archive_round_trip_preserves_files_history_and_soundfonts(store):
+    source = store.create("song.wav", io.BytesIO(b"audio"))
+    font_id = "a" * 8 + "-" + "b" * 4 + "-" + "c" * 4 + "-" + "d" * 4 + "-" + "e" * 12
+    source = store.put(source["id"], {**source, "soundfonts": [{"id": font_id, "name": "bank.sf2", "bankOffset": 1}]})
+    (store.root / source["id"] / "score.musicxml").write_text("<score/>", encoding="utf-8")
+    archive = store.export_archive(source["id"], {font_id: (".sf2", b"font-bytes")})
+    imported = store.import_archive(io.BytesIO(archive))
+    imported_dir = store.root / imported["id"]
+
+    assert imported["id"] != source["id"]
+    assert imported["soundfonts"] == source["soundfonts"]
+    assert (imported_dir / "audio.wav").read_bytes() == b"audio"
+    assert (imported_dir / "score.musicxml").read_text(encoding="utf-8") == "<score/>"
+    assert store.soundfont_path(imported["id"], font_id).read_bytes() == b"font-bytes"
+    revision = next((imported_dir / "history").glob("*.json"))
+    assert json.loads(revision.read_text(encoding="utf-8"))["id"] == imported["id"]
+
+
+def test_project_archive_rejects_traversal(store):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({"format": "muscriptor-project", "version": 1}))
+        archive.writestr("project.json", json.dumps({"audio_file": None}))
+        archive.writestr("../outside.txt", "unsafe")
+    buffer.seek(0)
+    with pytest.raises(ValueError, match="unsafe path"):
+        store.import_archive(buffer)
 
 
 def wav(seconds=2.0, rate=8000):

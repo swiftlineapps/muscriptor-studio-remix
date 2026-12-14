@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hitTest, NoteIndex, notesInBox, pitchAtY, type RollRect, type RollView } from "./hitTest";
+import { hitTest, NoteIndex, notesAt, notesInBox, pitchAtY, type RollRect, type RollView } from "./hitTest";
 
 const view: RollView = { keyWidth: 56, offsetSec: 0, pxPerSec: 100, pitchTop: 100, rowH: 10 };
 
@@ -76,6 +76,22 @@ describe("hitTest", () => {
       hitTest(200 + (i % 800), 100 + (i % 400), big, scrolled, "violin");
     }
     expect((performance.now() - started) / runs).toBeLessThan(1);
+  });
+});
+
+describe("notesAt", () => {
+  it("returns all same-pitch notes covering the pointer, not only the top note", () => {
+    const index = new NoteIndex([
+      rect("under", 60, 1, 2),
+      rect("top", 60, 1.2, 1.8),
+      rect("different-pitch", 61, 1, 2),
+      rect("later", 60, 2, 3),
+    ]);
+
+    expect(notesAt(xOf(1.5), yOf(60), index, view, null).map((note) => note.id)).toEqual([
+      "under",
+      "top",
+    ]);
   });
 });
 

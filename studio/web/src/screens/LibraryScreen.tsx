@@ -1,5 +1,16 @@
 import clsx from "clsx";
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, FileAudio, Plus, Search, Trash2 } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  FileAudio,
+  Plus,
+  Search,
+  Trash2,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, type ProjectSummary } from "../api";
 import { Button, IconButton, Modal, Select } from "../components/ui";
@@ -120,6 +131,7 @@ export function LibraryScreen() {
   const [size, setSize] = useState(loadRows);
   const [page, setPage] = useState(1);
   const [deleting, setDeleting] = useState<ProjectSummary | null>(null);
+  const [busyProjectId, setBusyProjectId] = useState<string | null>(null);
   const now = Date.now() / 1000;
 
   useEffect(() => {
@@ -153,6 +165,54 @@ export function LibraryScreen() {
     >
       <Trash2 size={15} />
     </IconButton>
+  );
+  async function copyProject(project: ProjectSummary) {
+    setBusyProjectId(project.id);
+    setError(null);
+    try {
+      await api.copyProject(project.id);
+      setProjects(await api.projects());
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusyProjectId(null);
+    }
+  }
+  async function exportProject(project: ProjectSummary) {
+    setBusyProjectId(project.id);
+    setError(null);
+    try {
+      const doc = await api.getProject(project.id);
+      const archive = await api.exportProject(doc);
+      const url = URL.createObjectURL(archive);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${project.name.replace(/[<>:"/\\|?*]/g, "_") || "project"}.muscrmxprj`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusyProjectId(null);
+    }
+  }
+  const projectActions = (project: ProjectSummary) => (
+    <>
+      <IconButton
+        label={`Copy ${project.name}`}
+        disabled={busyProjectId !== null}
+        onClick={() => void copyProject(project)}
+      >
+        <Copy size={15} />
+      </IconButton>
+      <IconButton
+        label={`Export ${project.name} as a complete project`}
+        disabled={busyProjectId !== null}
+        onClick={() => void exportProject(project)}
+      >
+        <Download size={15} />
+      </IconButton>
+    </>
   );
   const chooseSize = startOver((rows: number) => {
     setSize(rows);
@@ -237,6 +297,7 @@ export function LibraryScreen() {
                   >
                     Continue
                   </a>
+                  {projectActions(project)}
                   {deleteButton(project)}
                 </li>
               );
@@ -273,8 +334,8 @@ export function LibraryScreen() {
                 <th scope="col" className="w-32 py-2.5 font-medium">
                   Status
                 </th>
-                <th scope="col" className="w-12 py-2.5 pr-2 font-medium">
-                  <span className="sr-only">Delete</span>
+                <th scope="col" className="w-28 py-2.5 pr-2 font-medium">
+                  <span className="sr-only">Project actions</span>
                 </th>
               </tr>
             </thead>
@@ -295,7 +356,12 @@ export function LibraryScreen() {
                   <td className="py-2.5">
                     <StatusBadge status={statusOf(project)} />
                   </td>
-                  <td className="py-2.5 pr-2">{deleteButton(project)}</td>
+                  <td className="py-2.5 pr-2">
+                    <div className="flex items-center justify-end">
+                      {projectActions(project)}
+                      {deleteButton(project)}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
