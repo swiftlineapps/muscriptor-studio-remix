@@ -69,6 +69,14 @@ export function copyNotesToTrack(
   return add.length ? { add } : {};
 }
 
+/** Remove a track and all its notes in one reversible edit. */
+export function deleteTrackPatch(notes: ProjectNote[], track: ProjectTrack): Patch {
+  return {
+    remove: notes.filter((note) => trackIdOf(note) === track.id),
+    removeTrack: [track],
+  };
+}
+
 /** Reassign a complete source track into separated destination voices atomically. */
 export function separateTrackPatch(
   notes: ProjectNote[],

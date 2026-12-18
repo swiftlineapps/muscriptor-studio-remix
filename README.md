@@ -32,11 +32,16 @@ Remix is an independent fork of [MuScriptor Studio by FartyPants](https://github
 
 - **Enable Edit mode first** in the piano roll. Select an instrument and click **Edit** before dragging, drawing a selection rectangle or right-clicking notes. Outside Edit mode the roll is used for navigation and playback.
 - Select individual notes, Shift-click to extend a selection, or drag a marquee. Right-click selected notes for editing commands.
-- Move or copy selected notes to an existing track, extract them into a new track, or drag the selection onto a destination track in the sidebar.
-- Adjust independent track volume, mute and solo; edit note velocity separately. Multiple tracks can use the same instrument.
+- Move or copy selected notes to an existing track, extract them into a new track, copy them to a new track, or drag the selection onto a destination track in the sidebar.
+- Add blank instrument tracks or delete a track and its part from the instrument pane. Deletions can be undone.
+- Adjust independent track volume, mute and solo; edit note velocity separately. Multiple tracks can use the same instrument. Changing a track to an instrument already in use creates a separate numbered track (for example, **Violin 2**) instead of merging the parts.
+- Create a **Song Chords** accompaniment from the chord analysis of the entire arrangement, not just the selected instrument. It uses simple guitar-register chord tones and keeps detected sevenths or other common qualities when the full harmony supports them; the new acoustic-guitar track starts at low volume and can be edited or used for guitar/ukulele tablature.
 - Transpose selected notes by semitones or octaves (Shift+Up/Down), or transpose the entire song into another key without changing its rhythm. Unpitched percussion is excluded from pitch transposition.
 - Merge same-pitch fragments (Ctrl+J), split sustained notes at a snapped position or playhead, and preview cleanup of short, quiet or duplicated notes. Quantization can align selected onsets to the grid.
 - Set project tempo and meter, including for score-only projects. Changing the grid does not move existing note timestamps; setting BPM replaces a variable grid with a fixed one.
+- Hover over notes that overlap in the piano roll to see their note names and instruments. The tooltip lists up to five notes and indicates when more are present.
+- Right-click menus stay inside the browser window even when opened near an edge; longer menus group commands into collapsible sections.
+- Adjust the imported recording's level independently from the Recording/Notes balance in the transport. Source audio starts at 40% so it does not overpower the synthesized notes; the slider can be raised or lowered as needed.
 - Undo/redo compound note edits and save projects automatically. Right-click a score measure to select its corresponding piano-roll region; direct individual-note editing in the score is not implemented.
 
 ### Instrument validation and voice separation
@@ -60,6 +65,12 @@ Ukulele has standard G4–C4–E4–A4 and low-G G3–C4–E4–A4 tunings, conf
 5. Play, edit and export the combined arrangement.
 
 Native transfer preserves exact note data and relevant mixer/instrument metadata without a notation conversion. It does not contain original audio, model weights or SoundFont bytes. Integrated microphone recording and overdubbing are not part of Remix.
+
+### Name, copy and move complete projects
+
+When creating an audio project, edit its name on the start page; the audio filename is only the default. In the project library, **Copy** makes an independent local copy, including the project data, tracks, source audio and revision history.
+
+Use **Export** in the project library to save a complete project as `.muscrmxprj`. This portable archive includes the project's saved files, audio, revision history and referenced SoundFonts. On another computer, choose **Import a complete .muscrmxprj project** on the start page. This is different from `.mustrack`, which transfers tracks without the source audio or project history.
 
 ### MuseScore interoperability and printing
 
@@ -216,6 +227,8 @@ Most problems are fixed by running **install.bat** again: it skips what's alread
 2. Copy the `models` folder from the old computer into the new `C:\muscriptor-studio-remix-feature-advanced-score-editor`, replacing what's there.
 3. To bring your songs too, copy `studio\data` the same way.
 
+Alternatively, export a complete project as `.muscrmxprj` from the project library and import it on the new computer from the start page. This carries the individual project's saved files, audio, revision history and referenced SoundFonts.
+
 ## Updating
 
 Download the new ZIP as in Step 2, and extract it to a new folder. Copy `models` and `studio\data` into it from the old folder, and run install.bat there. Verify the new installation and your projects before deleting the old folder. Custom SoundFonts may need to be reimported if the browser profile or local URL changes.
@@ -340,7 +353,7 @@ If Windows npm scripts encounter MSYS2 `uname` errors, check `where uname` and `
 
 ### Current verification and limitations
 
-The latest development report records 310 passing frontend tests, 340 passing backend tests and a successful production build. These are reported development results, not independent cross-platform certification. Browser-level track import/voice separation tests and separated-score export integration coverage remain outstanding. The ukulele tab part-lookup fix has regression tests, but actual MuseScore engraving was not exercised in that test environment. The report also notes unresolved MusicXML semantic/placement gaps; complex scores should be checked after import. An npm audit finding was reported during initial dependency installation and its resolution has not been verified.
+The latest development report records 320 passing frontend tests, 340 passing backend tests and a successful production build. These are reported development results, not independent cross-platform certification. Browser-level track import/voice separation tests and separated-score export integration coverage remain outstanding. The ukulele tab part-lookup fix has regression tests, but actual MuseScore engraving was not exercised in that test environment. The report also notes unresolved MusicXML semantic/placement gaps; complex scores should be checked after import. An npm audit finding was reported during initial dependency installation and its resolution has not been verified.
 
 ### Credits
 

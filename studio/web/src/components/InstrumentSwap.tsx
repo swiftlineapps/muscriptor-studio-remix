@@ -12,14 +12,11 @@ import { useInstrumentList } from "./InstrumentPicker";
  */
 export function InstrumentSwap(props: {
   from: string;
-  /** Instruments that already have a track: choosing one merges into it. */
-  tracks: string[];
   customInstruments: CustomInstrument[];
-  customTracks: Record<string, string>;
   onPick: (to: string) => void;
   onClose: () => void;
 }) {
-  const { from, tracks, customInstruments, customTracks, onPick, onClose } = props;
+  const { from, customInstruments, onPick, onClose } = props;
   const available = useInstrumentList();
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
@@ -47,21 +44,19 @@ export function InstrumentSwap(props: {
         target: name,
         label: displayName(name),
         score: scoreInstrument(name, query),
-        merge: tracks.includes(name),
       })),
       ...customInstruments.map((instrument) => ({
         key: customInstrumentTarget(instrument.id),
         target: customInstrumentTarget(instrument.id),
         label: instrument.name,
         score: scoreInstrument(instrument.name, query),
-        merge: tracks.includes(customTracks[instrument.id] ?? ""),
       })),
     ];
     if (!query.trim()) return targets;
     return targets
       .filter((m) => m.score > 0)
       .sort((a, b) => b.score - a.score);
-  }, [available, customInstruments, customTracks, from, query, tracks]);
+  }, [available, customInstruments, from, query]);
 
   return (
     <div ref={root} className="mt-1.5" onClick={(e) => e.stopPropagation()}>
@@ -92,6 +87,9 @@ export function InstrumentSwap(props: {
         }}
         className="h-8 w-full rounded-control border border-line-strong bg-ink px-2 text-[13px] text-content outline-none placeholder:text-faint focus:border-accent"
       />
+      <p className="mt-1 px-1 text-[11px] text-muted">
+        An instrument already in use becomes a separate numbered track.
+      </p>
       {matches.length > 0 ? (
         <ul
           role="listbox"
@@ -114,7 +112,6 @@ export function InstrumentSwap(props: {
               )}
             >
               {match.label}
-              {match.merge && <span className="text-xs text-faint">merges</span>}
             </li>
           ))}
         </ul>

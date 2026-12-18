@@ -1,4 +1,5 @@
-import type { ProjectNote } from "../api";
+import type { ProjectNote, ProjectTrack } from "../api";
+import { nextTrackName } from "../instruments";
 import type { Patch } from "./noteStore";
 
 /** Drum notes are GM drum-map pitches, so they never trade places with pitched ones. */
@@ -12,45 +13,53 @@ export function instrumentTargets(available: string[], from: string): string[] {
   return available.filter((name) => name !== from && name !== DRUMS);
 }
 
+/** Keep a changed track independent when another track already uses the instrument. */
+export function independentInstrument(
+  instrument: string,
+  tracks: ProjectTrack[],
+  sourceTrackId?: string,
+): string {
+  if (!tracks.some((track) => track.instrument === instrument && track.id !== sourceTrackId)) {
+    return instrument;
+  }
+  return nextTrackName(instrument, tracks.map((track) => track.instrument));
+}
+
 /**
- * Give every note of `from` to `to`, as one undo step. Notes keep their ids,
- * pitches and times, so a track that already plays `to` takes them in.
+ * Change the instrument on every note of `from`, as one undo step. Track IDs,
+ * note IDs, pitches and times are preserved.
  */
-export function changeInstrument(notes: ProjectNote[], from: string, to: string, targetTrackId?: string): Patch {
+export function changeInstrument(notes: ProjectNote[], from: string, to: string): Patch {
   if (from === to || !canChangeInstrument(from) || !canChangeInstrument(to)) return {};
   return {
     update: notes
       .filter((n) => n.instrument === from)
       .map((before) => ({
         before,
-        after: { ...before, instrument: to, ...(targetTrackId ? { trackId: targetTrackId } : {}) },
+        after: { ...before, instrument: to },
       })),
   };
 }
 
-/**
- * Mute or solo state after `from` became `to`. A renamed track keeps its own;
- * one merged into an existing track takes that track's.
- */
-export function movedFlag(set: Set<string>, from: string, to: string, merged: boolean): Set<string> {
+/** Mute or solo state follows the track when its instrument identity changes. */
+export function movedFlag(set: Set<string>, from: string, to: string): Set<string> {
   if (!set.has(from)) return set;
   const next = new Set(set);
   next.delete(from);
-  if (!merged) next.add(to);
+  next.add(to);
   return next;
 }
 
-/** Mute or solo state once the change from `from` to `to` is undone. `had`: `from` was set. */
+/** Restore the source track's mute or solo state when an instrument change is undone. */
 export function restoredFlag(
   set: Set<string>,
   from: string,
   to: string,
-  merged: boolean,
   had: boolean,
 ): Set<string> {
   if (!had) return set;
   const next = new Set(set);
-  if (!merged) next.delete(to);
+  next.delete(to);
   next.add(from);
   return next;
 }

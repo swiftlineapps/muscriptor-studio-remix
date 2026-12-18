@@ -6,6 +6,7 @@ import { baseInstrument } from "./instruments";
 import type { Click } from "./metronome";
 import { loadSoundFont } from "./soundfonts";
 import { playbackPreset } from "./customInstruments";
+import { importedAudioGain } from "./audioMix";
 import workletUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url";
 
 /**
@@ -144,6 +145,7 @@ export class AudioEngine {
   private metronomeOn = false;
   private clickLevel = 0.5;
   private mix = 0.75; // 0 = full WAV, 1 = full MIDI
+  private recordingVolume = 0.4;
   /** When true: original audio hard-left, synthesis hard-right (mix ignored). */
   private stereo = false;
 
@@ -236,6 +238,12 @@ export class AudioEngine {
     this.applyMix();
   }
 
+  /** Set imported-audio gain independently of the recording/MIDI balance. */
+  setRecordingVolume(volume: number) {
+    this.recordingVolume = Math.max(0, Math.min(1, volume));
+    this.applyMix();
+  }
+
   /** Toggle stereo split: original → left, synthesis → right. Overrides mix. */
   setStereo(enabled: boolean) {
     this.stereo = enabled;
@@ -244,19 +252,26 @@ export class AudioEngine {
 
   private applyMix() {
     const t = this.ctx.currentTime;
+    this.wavGain.gain.setTargetAtTime(
+      importedAudioGain(
+        this.mix,
+        this.recordingVolume,
+        this.stereo,
+        this.wavBuffer?.numberOfChannels ?? 2,
+      ),
+      t,
+      0.01,
+    );
     if (this.stereo) {
       // Panned hard to opposite channels. Hard-panning a stereo signal sums
       // its L+R into one channel (up to +6 dB), so halve the gain of stereo
       // sources to stay at roughly the level they have in mix mode. Mono
       // sources pass through a hard pan at unity, so they need no trim.
-      const wavLevel = this.wavBuffer?.numberOfChannels === 1 ? 1 : 0.5;
-      this.wavGain.gain.setTargetAtTime(wavLevel, t, 0.01);
       this.midiGain.gain.setTargetAtTime(0.5, t, 0.01); // synth is stereo
       this.wavPanner.pan.setTargetAtTime(-1, t, 0.01);
       this.midiPanner.pan.setTargetAtTime(1, t, 0.01);
     } else {
       // Centered crossfade between the two buses.
-      this.wavGain.gain.setTargetAtTime(1 - this.mix, t, 0.01);
       this.midiGain.gain.setTargetAtTime(this.mix, t, 0.01);
       this.wavPanner.pan.setTargetAtTime(0, t, 0.01);
       this.midiPanner.pan.setTargetAtTime(0, t, 0.01);

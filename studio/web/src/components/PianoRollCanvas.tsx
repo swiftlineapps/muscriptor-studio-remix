@@ -549,6 +549,12 @@ export function PianoRollCanvas(props: {
                     {displayName(track.name)}
                   </MenuAction>
                 ))}
+                <MenuAction
+                  disabled={!editorRef.current.hasSelection}
+                  onClick={() => action((editor) => editor.copySelectionToNewTrack())}
+                >
+                  Copy selection to new track
+                </MenuAction>
               </MenuGroup>
             ) : null}
             <MenuAction onClick={() => action((editor) => editor.deleteSelection())}>Delete</MenuAction>

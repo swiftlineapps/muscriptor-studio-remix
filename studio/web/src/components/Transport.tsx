@@ -1,4 +1,3 @@
-import clsx from "clsx";
 import { Crosshair, Info, Pause, Play, Repeat, SkipBack, Timer } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Analysis, ChosenKey } from "../api";
@@ -215,6 +214,7 @@ export function Transport(props: {
   const [metronome, setMetronome] = useState(false);
   const [clickLevel, setClickLevel] = useState(0.5);
   const [mix, setMix] = useState(0.75);
+  const [recordingVolume, setRecordingVolume] = useState(0.4);
   const [tempoDraft, setTempoDraft] = useState(String(grid?.bpm ?? 120));
   const clock = useRef<HTMLSpanElement>(null);
   const total = useRef<HTMLSpanElement>(null);
@@ -239,6 +239,7 @@ export function Transport(props: {
   useEffect(() => audio.setMetronome(metronome), [audio, metronome]);
   useEffect(() => audio.setMetronomeLevel(clickLevel), [audio, clickLevel]);
   useEffect(() => audio.setMix(mix), [audio, mix]);
+  useEffect(() => audio.setRecordingVolume(recordingVolume), [audio, recordingVolume]);
 
   const commitTempo = () => {
     const bpm = Number(tempoDraft);
@@ -387,9 +388,22 @@ export function Transport(props: {
         )}
       </div>
 
-      <label
-        className={clsx("ml-auto flex items-center gap-2 text-xs text-muted")}
-      >
+      <label className="ml-auto flex items-center gap-2 text-xs text-muted">
+        Imported audio
+        <input
+          aria-label="Imported audio volume"
+          title="Adjust the source recording level independently of the MIDI balance"
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          value={recordingVolume}
+          onChange={(e) => setRecordingVolume(Number(e.target.value))}
+          className="range w-20"
+        />
+        <span className="tabular w-8 text-right">{Math.round(recordingVolume * 100)}%</span>
+      </label>
+      <label className="flex items-center gap-2 text-xs text-muted">
         Recording
         <input
           aria-label="Balance between the recording and the notes"

@@ -19,7 +19,13 @@ import { EditControls, RollToolbar } from "../components/Toolbar";
 import { TopBar } from "../components/TopBar";
 import { TranscribeBar } from "../components/TranscribeBar";
 import { Transport, type ProjectView } from "../components/Transport";
-import { canChangeInstrument, changeInstrument, movedFlag, restoredFlag } from "../editor/changeInstrument";
+import {
+  canChangeInstrument,
+  changeInstrument,
+  independentInstrument,
+  movedFlag,
+  restoredFlag,
+} from "../editor/changeInstrument";
 import { NO_GRID_BEAT, splitGuess } from "../editor/splitTrack";
 import { useEditorKeys } from "../hooks/useEditorKeys";
 import { gridWithMeter, useProject, type Range } from "../hooks/useProject";
@@ -39,7 +45,8 @@ import { ProgressEstimator } from "../progress";
 import { audibleNotes } from "../score";
 import { defaultInstrumentRange, notesOutOfRange } from "../editor/instrumentRanges";
 import { notesExceedingPolyphony } from "../editor/polyphony";
-import { separateTrackPatch } from "../editor/trackOperations";
+import { createChordTrack } from "../editor/chordTrack";
+import { deleteTrackPatch, separateTrackPatch } from "../editor/trackOperations";
 import { stringTuningForTrack } from "../editor/stringTuning";
 import type { SeparationResult } from "../editor/voiceSeparation";
 import {
@@ -118,6 +125,8 @@ export function ProjectScreen({
     notice,
   } = project;
   const editorRef = project.editor;
+  const [chordTrackBusy, setChordTrackBusy] = useState(false);
+  const [chordTrackError, setChordTrackError] = useState<string | null>(null);
   const [playbackWarning, setPlaybackWarning] = useState<string | null>(null);
   const [validationWarning, setValidationWarning] = useState<string | null>(null);
 
@@ -181,9 +190,13 @@ export function ProjectScreen({
   );
 
   const names = useMemo(
-    () =>
-      notes.length ? [...new Set(notes.map((n) => n.instrument))] : liveNames,
-    [notes, liveNames],
+    () => [
+      ...new Set([
+        ...(notes.length ? notes.map((note) => note.instrument) : liveNames),
+        ...(doc?.tracks ?? []).map((track) => track.instrument),
+      ]),
+    ],
+    [doc?.tracks, notes, liveNames],
   );
   const trackIds = useMemo(
     () => Object.fromEntries((doc?.tracks ?? []).map((track) => [track.instrument, track.id])),
@@ -191,12 +204,6 @@ export function ProjectScreen({
   );
   const trackLabels = useMemo(
     () => Object.fromEntries((doc?.tracks ?? []).map((track) => [track.instrument, track.name])),
-    [doc?.tracks],
-  );
-  const customTracks = useMemo(
-    () => Object.fromEntries((doc?.tracks ?? [])
-      .filter((track) => track.customInstrumentId)
-      .map((track) => [track.customInstrumentId!, track.instrument])),
     [doc?.tracks],
   );
   // A solo on a track that's gone would silence the rest, with no button left
@@ -325,12 +332,15 @@ export function ProjectScreen({
       ? doc?.customInstruments?.find((instrument) => instrument.id === customId)
       : undefined;
     if (customId && (!customInstrument || sourceTrack?.customInstrumentId === customId)) return;
-    const targetInstrument = customInstrument ? customTrackInstrument(customInstrument.id) : to;
-    const targetTrack = customInstrument
-      ? store.tracks.find((track) => track.customInstrumentId === customInstrument.id && track.id !== sourceTrack?.id)
-      : store.tracks.find((track) => track.instrument === to && track.id !== sourceTrack?.id);
-    const merged = targetTrack !== undefined;
-    if (sourceTrack?.instrument === targetInstrument && !merged) return;
+    const requestedInstrument = customInstrument ? customTrackInstrument(customInstrument.id) : to;
+    const targetInstrument = independentInstrument(requestedInstrument, store.tracks, sourceTrack?.id);
+    if (sourceTrack?.instrument === targetInstrument) return;
+    const customTrackCount = customInstrument
+      ? store.tracks.filter((track) => track.customInstrumentId === customInstrument.id && track.id !== sourceTrack?.id).length
+      : 0;
+    const targetName = customInstrument
+      ? `${customInstrument.name}${customTrackCount ? ` ${customTrackCount + 1}` : ""}`
+      : displayName(targetInstrument);
     const wasMuted = muted.has(from);
     const wasSolo = solo.has(from);
     const hadTab = doc?.fretboard?.tab === from;
@@ -342,50 +352,47 @@ export function ProjectScreen({
       sourceTrack.rangeLow === sourceDefaultRange.low &&
       sourceTrack.rangeHigh === sourceDefaultRange.high;
     // Mutes, solos and the tab follow the track, and come back with an undo.
-    // The tab follows a renamed track; a merged one has no part of its own.
     const forward = () => {
-      setMuted((m) => movedFlag(m, from, targetInstrument, merged));
-      setSolo((s) => movedFlag(s, from, targetInstrument, merged));
-      if (hadTab) project.moveTab(from, merged ? null : targetInstrument);
+      setMuted((m) => movedFlag(m, from, targetInstrument));
+      setSolo((s) => movedFlag(s, from, targetInstrument));
+      if (hadTab) project.moveTab(from, targetInstrument);
     };
     store.apply({
-      ...changeInstrument(store.notes, from, targetInstrument, targetTrack?.id),
-      ...(sourceTrack && targetTrack
-        ? { removeTrack: [sourceTrack] }
-        : sourceTrack
-          ? {
-              updateTrack: [
-                {
-                  before: sourceTrack,
-                  after: (() => {
-                    const { customInstrumentId: _oldCustomId, ...withoutCustom } = sourceTrack;
-                    return {
-                      ...withoutCustom,
-                      name: customInstrument?.name ?? displayName(to),
-                      instrument: targetInstrument,
-                      ...(customInstrument ? { customInstrumentId: customInstrument.id } : {}),
-                      rangeLow: customInstrument
-                        ? customInstrument.rangeLow
-                        : keepDefaultRange
-                          ? targetDefaultRange?.low ?? null
-                          : sourceTrack.rangeLow,
-                      rangeHigh: customInstrument
-                        ? customInstrument.rangeHigh
-                        : keepDefaultRange
-                          ? targetDefaultRange?.high ?? null
-                          : sourceTrack.rangeHigh,
-                    };
-                  })(),
-                },
-              ],
-            }
-          : {}),
+      ...changeInstrument(store.notes, from, targetInstrument),
+      ...(sourceTrack
+        ? {
+            updateTrack: [
+              {
+                before: sourceTrack,
+                after: (() => {
+                  const { customInstrumentId: _oldCustomId, ...withoutCustom } = sourceTrack;
+                  return {
+                    ...withoutCustom,
+                    name: targetName,
+                    instrument: targetInstrument,
+                    ...(customInstrument ? { customInstrumentId: customInstrument.id } : {}),
+                    rangeLow: customInstrument
+                      ? customInstrument.rangeLow
+                      : keepDefaultRange
+                        ? targetDefaultRange?.low ?? null
+                        : sourceTrack.rangeLow,
+                    rangeHigh: customInstrument
+                      ? customInstrument.rangeHigh
+                      : keepDefaultRange
+                        ? targetDefaultRange?.high ?? null
+                        : sourceTrack.rangeHigh,
+                  };
+                })(),
+              },
+            ],
+          }
+        : {}),
       effect: {
         redo: forward,
         undo: () => {
-          setMuted((m) => restoredFlag(m, from, to, merged, wasMuted));
-          setSolo((s) => restoredFlag(s, from, to, merged, wasSolo));
-          if (hadTab) project.moveTab(merged ? null : targetInstrument, from);
+          setMuted((m) => restoredFlag(m, from, targetInstrument, wasMuted));
+          setSolo((s) => restoredFlag(s, from, targetInstrument, wasSolo));
+          if (hadTab) project.moveTab(targetInstrument, from);
         },
       },
     });
@@ -393,6 +400,91 @@ export function ProjectScreen({
     if (active === from) {
       setActive(targetInstrument);
       editorRef.current?.setActive(targetInstrument);
+    }
+  };
+
+  const addBlankTrack = (instrument: string) => {
+    const store = project.store.current;
+    if (!store) return;
+    const targetInstrument = independentInstrument(instrument, store.tracks);
+    const range = defaultInstrumentRange(targetInstrument);
+    const track: ProjectTrack = {
+      id: crypto.randomUUID(),
+      name: displayName(targetInstrument),
+      instrument: targetInstrument,
+      volume: 127,
+      rangeLow: range?.low ?? null,
+      rangeHigh: range?.high ?? null,
+    };
+    store.apply({ addTrack: [track] });
+    setActive(targetInstrument);
+    editorRef.current?.setActive(targetInstrument);
+  };
+
+  const deleteTrack = (trackId: string) => {
+    const store = project.store.current;
+    const track = store?.getTrack(trackId);
+    if (!store || !track) return;
+    const wasMuted = muted.has(track.instrument);
+    const wasSolo = solo.has(track.instrument);
+    const hadTab = doc?.fretboard?.tab === track.instrument;
+    const nextActive = store.tracks.find((candidate) => candidate.id !== track.id)?.instrument ?? null;
+    const forward = () => {
+      setMuted((current) => withName(current, track.instrument, false));
+      setSolo((current) => withName(current, track.instrument, false));
+      if (hadTab) project.moveTab(track.instrument, null);
+    };
+    store.apply({
+      ...deleteTrackPatch(store.notes, track),
+      effect: {
+        redo: forward,
+        undo: () => {
+          setMuted((current) => withName(current, track.instrument, wasMuted));
+          setSolo((current) => withName(current, track.instrument, wasSolo));
+          if (hadTab) project.moveTab(null, track.instrument);
+        },
+      },
+    });
+    forward();
+    if (active === track.instrument) {
+      setActive(nextActive);
+      editorRef.current?.setActive(nextActive);
+    }
+  };
+
+  const addChordTrack = async () => {
+    const store = project.store.current;
+    const current = doc;
+    if (!store || !current) return;
+    const sourceNotes = store.notes;
+    setChordTrackBusy(true);
+    setChordTrackError(null);
+    try {
+      const result = await api.analysis(sourceNotes, current.beat_grid, current.key ?? null);
+      if (project.store.current !== store || store.notes !== sourceNotes) {
+        setChordTrackError("The notes changed during chord analysis. Try adding the chord track again.");
+        return;
+      }
+      const { track, notes: chordNotes } = createChordTrack(
+        result.chords,
+        current.beat_grid?.onset_delay ?? 0,
+        store.tracks,
+      );
+      if (chordNotes.length === 0) {
+        setChordTrackError("No song-wide chords could be identified for a chord track.");
+        return;
+      }
+      setVolumes((currentVolumes) => ({ ...currentVolumes, [track.instrument]: track.volume }));
+      audio.setInstrumentVolume(track.instrument, track.volume);
+      store.apply({ add: chordNotes, addTrack: [track] });
+      setActive(track.instrument);
+      editorRef.current?.setActive(track.instrument);
+    } catch (reason) {
+      setChordTrackError(
+        `Couldn't create the chord track: ${reason instanceof Error ? reason.message : String(reason)}`,
+      );
+    } finally {
+      setChordTrackBusy(false);
     }
   };
 
@@ -782,12 +874,12 @@ export function ProjectScreen({
         </p>
       )}
 
-      {(error || notice || playbackWarning || validationWarning) && (
+      {(error || notice || playbackWarning || validationWarning || chordTrackError) && (
         <p
-          role={error ? "alert" : "status"}
-          className={`shrink-0 border-b border-line px-3 py-1.5 text-[13px] ${error ? "text-danger" : "text-muted"}`}
+          role={error || chordTrackError ? "alert" : "status"}
+          className={`shrink-0 border-b border-line px-3 py-1.5 text-[13px] ${error || chordTrackError ? "text-danger" : "text-muted"}`}
         >
-          {error ?? notice ?? validationWarning ?? playbackWarning}
+          {error ?? chordTrackError ?? notice ?? validationWarning ?? playbackWarning}
         </p>
       )}
 
@@ -923,7 +1015,6 @@ export function ProjectScreen({
           tracks={doc?.tracks ?? []}
           labels={trackLabels}
           customInstruments={doc?.customInstruments ?? []}
-          customTracks={customTracks}
           trackIds={trackIds}
           muted={muted}
           solo={solo}
@@ -944,6 +1035,12 @@ export function ProjectScreen({
           }}
           onHover={(name) => rollRef.current?.setHighlightedInstrument(name)}
           onChangeInstrument={phase === "ready" && !working && !editorRef.current?.splitting ? changeTrack : null}
+          onAddTrack={phase === "ready" && !working && !editorRef.current?.splitting ? addBlankTrack : null}
+          onAddChordTrack={phase === "ready" && !working && !editorRef.current?.splitting ? addChordTrack : null}
+          chordCount={analysis?.chords.length ?? 0}
+          chordTrackBusy={chordTrackBusy}
+          hasChordTrack={(doc?.tracks ?? []).some((track) => track.name === "Song Chords")}
+          onDeleteTrack={phase === "ready" && !working && !editorRef.current?.splitting ? deleteTrack : null}
           onAddCustomInstrument={() => setShowCustomInstrument(true)}
           onSelectOutOfRange={(trackId) => editorRef.current?.selectOutOfRange(trackId)}
           onSelectExcessivePolyphony={selectExcessiveNotes}

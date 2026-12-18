@@ -420,6 +420,27 @@ export class RollEditor {
     return true;
   }
 
+  copySelectionToNewTrack(): ProjectTrack | null {
+    const notes = this.selectedNotes();
+    if (notes.length === 0) return null;
+    const first = notes[0];
+    const source =
+      this.store.getTrack(trackIdOf(first)) ??
+      this.store.tracks.find((track) => track.instrument === first.instrument) ?? {
+        id: trackIdOf(first),
+        name: displayName(first.instrument),
+        instrument: first.instrument,
+        volume: 127,
+      };
+    const target = extractedTrack(source, this.store.tracks);
+    const patch = copyNotesToTrack(notes, this.selected, target);
+    if (!patch.add?.length) return null;
+    this.store.apply({ ...patch, addTrack: [target] });
+    this.selected = new Set(patch.add.map((note) => note.id));
+    this.pushState();
+    return target;
+  }
+
   private snapped(displayTime: number, bypass: boolean): number {
     return this.snap && !bypass ? snapTime(displayTime, this.grid) : displayTime;
   }

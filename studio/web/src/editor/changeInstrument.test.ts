@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectNote } from "../api";
-import { changeInstrument, instrumentTargets, movedFlag, restoredFlag } from "./changeInstrument";
+import { changeInstrument, independentInstrument, instrumentTargets, movedFlag, restoredFlag } from "./changeInstrument";
 import { NoteStore } from "./noteStore";
 
 const note = (id: string, instrument: string, pitch = 60): ProjectNote => ({
@@ -22,10 +22,11 @@ describe("changeInstrument", () => {
     expect(store.get("c")).toBe(notes[2]);
   });
 
-  it("merges into a track that already plays the instrument, and undoes in one step", () => {
+  it("changes notes to an independent instrument identity and undoes in one step", () => {
     const store = new NoteStore(notes);
-    store.apply(changeInstrument(store.notes, "string_ensemble", "flutes"));
-    expect(new Set(store.notes.map((n) => n.instrument))).toEqual(new Set(["flutes"]));
+    store.apply(changeInstrument(store.notes, "string_ensemble", "flutes#2"));
+    expect(store.notes.filter((n) => n.instrument === "flutes#2")).toHaveLength(2);
+    expect(store.notes.find((n) => n.id === "c")?.instrument).toBe("flutes");
     store.undo();
     expect(store.notes.filter((n) => n.instrument === "string_ensemble")).toHaveLength(2);
     expect(store.canUndo).toBe(false);
@@ -48,15 +49,27 @@ describe("instrumentTargets", () => {
   });
 });
 
-describe("restoredFlag", () => {
-  it("puts a renamed track's state back", () => {
-    expect(restoredFlag(new Set(["violin"]), "flutes", "violin", false, true)).toEqual(new Set(["flutes"]));
+describe("independentInstrument", () => {
+  it("uses the requested instrument when unoccupied and numbers it when occupied", () => {
+    const tracks = [
+      { id: "cello", name: "Cello", instrument: "cello", volume: 127 },
+      { id: "violin", name: "Violin", instrument: "violin", volume: 127 },
+    ];
+    expect(independentInstrument("flutes", tracks, "cello")).toBe("flutes");
+    expect(independentInstrument("violin", tracks, "cello")).toBe("violin#2");
   });
 
-  it("gives an unmerged track its own state, and leaves the other track's", () => {
-    expect(restoredFlag(new Set(["violin"]), "flutes", "violin", true, true)).toEqual(new Set(["flutes", "violin"]));
-    const other = new Set(["violin"]);
-    expect(restoredFlag(other, "flutes", "violin", true, false)).toBe(other);
+  it("does not treat the source track as an occupied destination", () => {
+    const track = { id: "violin", name: "Violin", instrument: "violin", volume: 127 };
+    expect(independentInstrument("violin", [track], track.id)).toBe("violin");
+  });
+});
+
+describe("restoredFlag", () => {
+  it("puts a renamed track's state back", () => {
+    expect(restoredFlag(new Set(["violin", "drums"]), "flutes", "violin", true)).toEqual(new Set(["flutes", "drums"]));
+    const unchanged = new Set(["drums"]);
+    expect(restoredFlag(unchanged, "flutes", "violin", false)).toBe(unchanged);
   });
 });
 
@@ -77,12 +90,8 @@ describe("a patch's effect", () => {
 
 describe("movedFlag", () => {
   it("carries a renamed track's mute or solo to its new name", () => {
-    expect(movedFlag(new Set(["flutes"]), "flutes", "violin", false)).toEqual(new Set(["violin"]));
-  });
-
-  it("gives a merged track the state of the track it joined", () => {
-    expect(movedFlag(new Set(["flutes"]), "flutes", "violin", true)).toEqual(new Set());
+    expect(movedFlag(new Set(["flutes"]), "flutes", "violin")).toEqual(new Set(["violin"]));
     const other = new Set(["drums"]);
-    expect(movedFlag(other, "flutes", "violin", false)).toBe(other);
+    expect(movedFlag(other, "flutes", "violin")).toBe(other);
   });
 });

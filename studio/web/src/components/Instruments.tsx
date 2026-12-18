@@ -1,11 +1,12 @@
 import clsx from "clsx";
-import { ArrowLeftRight, Volume2, VolumeX } from "lucide-react";
+import { ArrowLeftRight, Music2, Plus, Trash2, Volume2, VolumeX } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { CustomInstrument, ProjectNote, ProjectTrack } from "../api";
 import { canChangeInstrument } from "../editor/changeInstrument";
 import { defaultMaxPolyphony } from "../editor/polyphony";
 import { baseInstrument, displayName, label } from "../instruments";
 import { instrumentColor } from "../pianoroll";
+import { InstrumentPicker } from "./InstrumentPicker";
 import { InstrumentSwap } from "./InstrumentSwap";
 import { IconButton } from "./ui";
 
@@ -40,7 +41,6 @@ export function InstrumentPanel(props: {
   tracks: ProjectTrack[];
   labels: Record<string, string>;
   customInstruments: CustomInstrument[];
-  customTracks: Record<string, string>;
   trackIds: Record<string, string>;
   muted: Set<string>;
   solo: Set<string>;
@@ -53,6 +53,12 @@ export function InstrumentPanel(props: {
   onVolume: (name: string, volume: number) => void;
   onHover: (name: string | null) => void;
   onAddCustomInstrument: () => void;
+  onAddTrack: ((instrument: string) => void) | null;
+  onAddChordTrack: (() => void) | null;
+  chordCount: number;
+  chordTrackBusy: boolean;
+  hasChordTrack: boolean;
+  onDeleteTrack: ((trackId: string) => void) | null;
   onSelectOutOfRange: (trackId: string) => void;
   onSelectExcessivePolyphony: (trackId: string) => void;
   onSelectUnplayable: (trackId: string) => void;
@@ -62,30 +68,94 @@ export function InstrumentPanel(props: {
   onChangeInstrument: ((from: string, to: string) => void) | null;
 }) {
   const {
-    notes, names, tracks, labels, customInstruments, customTracks, trackIds, muted, solo, volumes, active,
+    notes, names, tracks, labels, customInstruments, trackIds, muted, solo, volumes, active,
     onActivate, onMute, onSolo, onVolume, onHover, onAddCustomInstrument,
   } = props;
   const {
-    onChangeInstrument, onSelectOutOfRange, onSelectExcessivePolyphony,
+    onChangeInstrument, onAddTrack, onAddChordTrack, chordCount, chordTrackBusy, hasChordTrack,
+    onDeleteTrack, onSelectOutOfRange, onSelectExcessivePolyphony,
     onSelectUnplayable, onAnalyzeTrack, onMaxPolyphonyChange,
   } = props;
   const rows = useMemo(() => instrumentRows(notes, names), [notes, names]);
   const [changing, setChanging] = useState<string | null>(null);
+  const [addingTrack, setAddingTrack] = useState(false);
+  const [newTrackInstruments, setNewTrackInstruments] = useState<Set<string>>(new Set());
   return (
     <aside className="flex w-64 shrink-0 flex-col overflow-y-auto border-l border-line bg-panel">
       <div className="flex items-center justify-between px-3 pt-3 pb-1">
         <h2 className="text-[13px] font-semibold text-content">Instruments</h2>
-        <button
-          type="button"
-          onClick={onAddCustomInstrument}
-          className="text-xs font-medium text-accent hover:underline"
-        >
-          Add custom
-        </button>
+        <div className="flex gap-2">
+          {onAddTrack && (
+            <button
+              type="button"
+              aria-expanded={addingTrack}
+              onClick={() => {
+                setAddingTrack((open) => !open);
+                setNewTrackInstruments(new Set());
+              }}
+              className="text-xs font-medium text-accent hover:underline"
+            >
+              Add track
+            </button>
+          )}
+          {onAddChordTrack && (
+            <IconButton
+              label={
+                chordTrackBusy
+                  ? "Analyzing song-wide chords"
+                  : hasChordTrack
+                    ? "Song chord track already exists"
+                    : chordCount > 0
+                      ? "Create a quiet chord track from the whole song"
+                      : "No song-wide chords are available yet"
+              }
+              disabled={chordTrackBusy || chordCount === 0 || hasChordTrack}
+              onClick={onAddChordTrack}
+              className="!size-7"
+            >
+              <Music2 size={14} />
+            </IconButton>
+          )}
+          <button
+            type="button"
+            onClick={onAddCustomInstrument}
+            className="text-xs font-medium text-accent hover:underline"
+          >
+            Add custom
+          </button>
+        </div>
       </div>
+      {addingTrack && onAddTrack && (
+        <div className="mx-3 mb-2 rounded-control border border-line p-2">
+          <p className="mb-1.5 text-xs text-muted">Choose an instrument for the blank track.</p>
+          <InstrumentPicker
+            selected={newTrackInstruments}
+            onChange={(next) =>
+              setNewTrackInstruments(next.size > 1 ? new Set([[...next].at(-1)!]) : next)
+            }
+          />
+          <button
+            type="button"
+            disabled={newTrackInstruments.size === 0}
+            onClick={() => {
+              const instrument = [...newTrackInstruments][0];
+              if (!instrument) return;
+              onAddTrack(instrument);
+              setNewTrackInstruments(new Set());
+              setAddingTrack(false);
+            }}
+            className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline disabled:cursor-default disabled:opacity-45"
+          >
+            <Plus size={13} />
+            Create blank track
+          </button>
+        </div>
+      )}
       {active && <p className="px-3 pb-1 text-xs text-muted">Click an instrument to edit its notes.</p>}
       {rows.length === 0 && (
-        <p className="px-3 text-xs text-muted">Instruments appear here after transcription.</p>
+        <p className="px-3 text-xs text-muted">
+          {onAddTrack ? "No instrument tracks. Add a blank track to start editing." : "Instruments appear here after transcription."}
+        </p>
       )}
       <div className="px-1.5 pb-2">
         {rows.map(({ name, count, points }) => {
@@ -116,7 +186,7 @@ export function InstrumentPanel(props: {
                   <div className={clsx("truncate text-[13px] font-medium", silent ? "text-faint" : "text-content")}>
                     {labels[name] ?? displayName(name)}
                   </div>
-                  {count > 0 && <div className="tabular text-xs text-muted">{count.toLocaleString()} notes</div>}
+                  <div className="tabular text-xs text-muted">{count.toLocaleString()} notes</div>
                 </div>
                 {onChangeInstrument && canChangeInstrument(name) && (
                   <IconButton
@@ -154,6 +224,18 @@ export function InstrumentPanel(props: {
                 >
                   {muted.has(name) ? <VolumeX size={14} /> : <Volume2 size={14} />}
                 </IconButton>
+                {onDeleteTrack && track && (
+                  <IconButton
+                    label={`Delete ${track.name} track`}
+                    className="!size-7"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onDeleteTrack(track.id);
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </IconButton>
+                )}
               </div>
               {count > 0 && (
                 <svg
@@ -252,9 +334,7 @@ export function InstrumentPanel(props: {
               {changing === name && onChangeInstrument && (
                 <InstrumentSwap
                   from={name}
-                  tracks={names}
                   customInstruments={customInstruments}
-                  customTracks={customTracks}
                   onPick={(to) => {
                     setChanging(null);
                     onChangeInstrument(name, to);

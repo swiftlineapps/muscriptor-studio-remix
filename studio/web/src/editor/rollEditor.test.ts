@@ -341,6 +341,28 @@ describe("RollEditor", () => {
     expect(store.notes).toEqual([original]);
   });
 
+  it("copies selected notes to a new independently numbered track", () => {
+    const original = stored("a", 60, 1, 2);
+    const { store, editor } = setup([original]);
+    editor.down(X(1.5), Y(60), false);
+    editor.up();
+
+    const created = editor.copySelectionToNewTrack()!;
+    expect(created).toMatchObject({ name: "Violin 2", instrument: "violin#2", volume: 127 });
+    expect(store.tracks).toContainEqual(created);
+    expect(store.notes).toHaveLength(2);
+    expect(store.notes.find((note) => note.id !== original.id)).toMatchObject({
+      trackId: created.id,
+      instrument: created.instrument,
+      pitch: original.pitch,
+      start: original.start,
+      end: original.end,
+    });
+    store.undo();
+    expect(store.notes).toEqual([original]);
+    expect(store.tracks).toEqual([]);
+  });
+
   it("drops a dragged selection onto a track without committing a canvas move", () => {
     const source: ProjectTrack = { id: "source", name: "Violin", instrument: "violin", volume: 74 };
     const target: ProjectTrack = { id: "target", name: "Cello", instrument: "cello", volume: 42 };
